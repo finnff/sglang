@@ -1459,6 +1459,11 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # A/B, DFlash2 only: "fp8" = weight-only FP8 drafter linears / derived draft head.
+    SGLANG_DFLASH_DRAFTER_PREC = EnvStr("")
+    SGLANG_DFLASH_DRAFT_HEAD_PREC = EnvStr("")
+    # JSON {"ids": [...]}: the head rows to keep. Empty keeps the full vocab.
+    SGLANG_DFLASH_DRAFT_VOCAB_FILE = EnvStr("")
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")

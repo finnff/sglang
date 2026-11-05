@@ -583,6 +583,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._fused_kv_helper: Optional[object] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
+        self._init_draft_fp8()
 
         supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
         self._use_triton_prepare_block = supports_gpu_triton
@@ -961,6 +962,42 @@ class DFlashWorkerV2(BaseSpecWorker):
             max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
             tp_group=tp_group if tp_group.world_size > 1 else None,
         )
+
+    def _init_draft_fp8(self) -> None:
+        """Runs before the KV pool is sized, so the pool sees the real weight bytes.
+        After the fused KV helper, which keeps its own copy of the K/V rows."""
+        drafter_prec = envs.SGLANG_DFLASH_DRAFTER_PREC.get()
+        head_prec = envs.SGLANG_DFLASH_DRAFT_HEAD_PREC.get()
+        if not drafter_prec and not head_prec:
+            return
+        if self.selector is None:
+            raise ValueError("FP8 draft flags need a DFlash2 selector draft.")
+        if {drafter_prec, head_prec} - {"", "fp8"}:
+            raise ValueError("FP8 draft flags take fp8 or empty.")
+        from sglang.srt.speculative.dflash_draft_fp8 import (
+            DerivedDraftHead,
+            load_draft_vocab,
+            quantize_draft_linears,
+        )
+
+        if drafter_prec:
+            freed = quantize_draft_linears(
+                self.draft_model.layers, free_qkv=self._fused_kv_helper is not None
+            )
+            if self._target_tp_rank == 0:
+                logger.info(
+                    "DFLASH FP8 drafter linears on, %.1f MB bf16 freed per rank.",
+                    freed / 2**20,
+                )
+        if head_prec:
+            lm_head = unwrap_lora_layer(self.target_worker.model_runner.model.lm_head)
+            if not is_dense_head_weight(getattr(lm_head, "weight", None)):
+                raise ValueError("The derived draft head needs a dense target lm_head.")
+            vocab_file = envs.SGLANG_DFLASH_DRAFT_VOCAB_FILE.get()
+            self.draft_model.draft_head = DerivedDraftHead(
+                lm_head, load_draft_vocab(vocab_file) if vocab_file else None
+            )
+        torch.cuda.empty_cache()
 
     def _init_fused_kv_helper(self) -> None:
         """Initialize the fused KV materialization helper with pre-stacked weights."""

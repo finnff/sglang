@@ -1238,6 +1238,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        # Optional FP8 proposal head derived from the target's; see DerivedDraftHead.
+        self.draft_head = None
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
@@ -1253,9 +1255,13 @@ class DFlash2DraftModel(DFlashDraftModel):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
+        k = self.candidate_selector.top_k
+        if self.draft_head is not None:
+            ids, vals = self.draft_head.topk(hidden, k, _radix_topk)
+            return ids, self._transform_unary_logits(vals)
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden, self.lm_head, k
         )
         return ids, self._transform_unary_logits(vals)
 
