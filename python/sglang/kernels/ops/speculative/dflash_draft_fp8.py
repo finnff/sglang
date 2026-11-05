@@ -60,14 +60,23 @@ def _w8a16_kernel(
     )
 
 
-def _pick_config(n: int, k: int) -> Tuple[int, int, int, int]:
-    """(block_n, block_k, num_warps, num_stages) for M <= 64 on sm_120's 99 KB of smem."""
-    block_k = 256 if k % 256 == 0 else 128
-    return 32, block_k, 4, 3
+def _pick_config(block_m: int, n: int, k: int) -> Tuple[int, int, int, int]:
+    """(block_n, block_k, num_warps, num_stages), swept on sm_120 (99 KB of smem).
 
-
-def _smem_bytes(block_m, block_n, block_k, stages) -> int:
-    return stages * (block_m * block_k * 2 + block_n * block_k * 2)
+    M <= 16 reaches ~1.55 TB/s of weight reads, ~2x bf16 cuBLAS. M = 48 only reaches
+    ~0.9 TB/s because the x tile eats the pipeline stages: ~1.2x.
+    """
+    if block_m <= 16:
+        if n >= 32768:
+            return 64, 256, 8, 3
+        if k <= 2048 or k % 256:
+            return 32, 128, 4, 4
+        return 32, 256, 4, 4
+    if block_m <= 32:
+        return 32, 128, 4, 4
+    if n >= 16384:
+        return 64, 128, 4, 3
+    return 32, 128, 4, 4
 
 
 def w8a16_gemm(
@@ -79,19 +88,14 @@ def w8a16_gemm(
     out = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
     if m == 0:
         return out
-    block_n, block_k, num_warps, num_stages = _pick_config(n, k)
-    if k % block_k:
-        raise ValueError(f"K={k} must be a multiple of block_k={block_k}")
+    if x.dtype != torch.bfloat16:
+        x = x.to(torch.bfloat16)
     for m0 in range(0, m, _MAX_BLOCK_M):
         rows = min(_MAX_BLOCK_M, m - m0)
         block_m = max(16, triton.next_power_of_2(rows))
-        stages = num_stages
-        bk = block_k
-        while _smem_bytes(block_m, block_n, bk, stages) > 88 * 1024:
-            if stages > 2:
-                stages -= 1
-            else:
-                bk //= 2
+        block_n, block_k, num_warps, num_stages = _pick_config(block_m, n, k)
+        if k % block_k:
+            raise ValueError(f"K={k} must be a multiple of block_k={block_k}")
         _w8a16_kernel[(triton.cdiv(n, block_n),)](
             x[m0:],
             weight,
@@ -105,9 +109,9 @@ def w8a16_gemm(
             out.stride(0),
             BLOCK_M=block_m,
             BLOCK_N=block_n,
-            BLOCK_K=bk,
+            BLOCK_K=block_k,
             num_warps=num_warps,
-            num_stages=stages,
+            num_stages=num_stages,
         )
     return out
 
