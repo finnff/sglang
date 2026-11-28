@@ -62,7 +62,9 @@ __global__ void __launch_bounds__(kBlockThreads) route_topk_meta_lowm_kernel(
     int32_t* __restrict__ offsets,
     float route_scale,
     int32_t groups,
-    int32_t T) {
+    int32_t T,
+    int32_t expert_start,
+    int32_t num_local) {
   constexpr int32_t kMaxN = kMaxTokens * kTopK;
   constexpr int32_t kMaxChunks = (kMaxN + 31) >> 5;
 
@@ -172,19 +174,23 @@ __global__ void __launch_bounds__(kBlockThreads) route_topk_meta_lowm_kernel(
   __syncthreads();
 
   int32_t const p = static_cast<int32_t>(threadIdx.x);
-  int32_t const e = (p < n) ? s_ids[p] : kNumExperts;
+  int32_t const raw_e = (p < n) ? s_ids[p] : -1;
+  int32_t const e = raw_e - expert_start;
+  bool const valid_e = (p < n) && (static_cast<uint32_t>(e) < static_cast<uint32_t>(num_local));
+  int32_t const key_e = valid_e ? e : kNumExperts;
   float const w = (p < n) ? s_w[p] : 0.0f;
   int32_t rank = 0;
   if (warp < chunks) {
-    uint32_t const same = same_lanes(e);
+    uint32_t const same = same_lanes(key_e);
     rank = __popc(same & ((1u << lane) - 1u));
-    if (e < kNumExperts && lane == __ffs(same) - 1) {
+    if (valid_e && lane == __ffs(same) - 1) {
       s_chunk_counts[warp][e] = static_cast<uint16_t>(__popc(same));
     }
   }
   __syncthreads();
 
-  if (threadIdx.x < static_cast<uint32_t>(kNumExperts)) {
+  int32_t const num_warps_e = num_local >> 5;
+  if (threadIdx.x < static_cast<uint32_t>(num_local)) {
     int32_t const ex = static_cast<int32_t>(threadIdx.x);
     int32_t sum = 0;
     for (int32_t c = 0; c < chunks; ++c) {
@@ -204,7 +210,7 @@ __global__ void __launch_bounds__(kBlockThreads) route_topk_meta_lowm_kernel(
   __syncthreads();
 
   if (warp == 0 && lane < 4) {
-    int32_t ws = s_warp_sums[lane];
+    int32_t ws = (lane < num_warps_e) ? s_warp_sums[lane] : 0;
 #pragma unroll
     for (int32_t s = 1; s < 4; s *= 2) {
       int32_t const y = __shfl_up_sync(0xFu, ws, s);
@@ -214,22 +220,26 @@ __global__ void __launch_bounds__(kBlockThreads) route_topk_meta_lowm_kernel(
   }
   __syncthreads();
 
-  if (threadIdx.x < static_cast<uint32_t>(kNumExperts)) {
+  if (threadIdx.x < static_cast<uint32_t>(num_local)) {
     int32_t const base = s_expert_start[threadIdx.x] + (warp ? s_warp_sums[warp - 1] : 0);
     s_expert_start[threadIdx.x] = base;
     offsets[threadIdx.x] = base;
     if (threadIdx.x == 0) {
-      s_expert_start[kNumExperts] = s_warp_sums[3];
-      offsets[kNumExperts] = s_warp_sums[3];
+      s_expert_start[num_local] = s_warp_sums[num_warps_e - 1];
+      offsets[num_local] = s_warp_sums[num_warps_e - 1];
     }
   }
   __syncthreads();
 
   if (p < n) {
-    int32_t const dst = s_expert_start[e] + s_chunk_counts[warp][e] + rank;
-    dst2src[dst] = p;
-    gammas[dst] = w;
-    src2dst[p] = dst;
+    if (valid_e) {
+      int32_t const dst = s_expert_start[e] + s_chunk_counts[warp][e] + rank;
+      dst2src[dst] = p;
+      gammas[dst] = w;
+      src2dst[p] = dst;
+    } else {
+      src2dst[p] = -1;
+    }
   }
   device::PDLTriggerSecondary<true>();
 }
@@ -242,7 +252,9 @@ __global__ void __launch_bounds__(kBlockThreads) route_metadata_lowm_kernel(
     int32_t* __restrict__ dst2src,
     float* __restrict__ gammas,
     int32_t* __restrict__ offsets,
-    int32_t n) {
+    int32_t n,
+    int32_t expert_start,
+    int32_t num_local) {
   __shared__ alignas(16) uint16_t s_chunk_counts[kMaxChunks][kNumExperts];
   __shared__ int32_t s_expert_start[kNumExperts + 1];
   __shared__ int32_t s_warp_sums[4];
@@ -257,14 +269,16 @@ __global__ void __launch_bounds__(kBlockThreads) route_metadata_lowm_kernel(
   device::PDLWaitPrimary<true>();
 
   int32_t const p = static_cast<int32_t>(threadIdx.x);
-  int32_t const e = (p < n) ? ids[p] : kNumExperts;
-  bool const valid_e = (p < n) && (static_cast<uint32_t>(e) < static_cast<uint32_t>(kNumExperts));
+  int32_t const raw_e = (p < n) ? ids[p] : -1;
+  int32_t const e = raw_e - expert_start;
+  bool const valid_e = (p < n) && (static_cast<uint32_t>(e) < static_cast<uint32_t>(num_local));
+  int32_t const key_e = valid_e ? e : kNumExperts;
   float const w = (p < n) ? weights[p] : 0.0f;
   __syncthreads();
 
   int32_t rank = 0;
   if (warp < chunks) {
-    uint32_t const same = same_lanes(e);
+    uint32_t const same = same_lanes(key_e);
     rank = __popc(same & ((1u << lane) - 1u));
     if (valid_e && lane == __ffs(same) - 1) {
       s_chunk_counts[warp][e] = static_cast<uint16_t>(__popc(same));
@@ -272,7 +286,8 @@ __global__ void __launch_bounds__(kBlockThreads) route_metadata_lowm_kernel(
   }
   __syncthreads();
 
-  if (threadIdx.x < static_cast<uint32_t>(kNumExperts)) {
+  int32_t const num_warps_e = num_local >> 5;
+  if (threadIdx.x < static_cast<uint32_t>(num_local)) {
     int32_t const ex = static_cast<int32_t>(threadIdx.x);
     int32_t sum = 0;
     for (int32_t c = 0; c < chunks; ++c) {
@@ -292,7 +307,7 @@ __global__ void __launch_bounds__(kBlockThreads) route_metadata_lowm_kernel(
   __syncthreads();
 
   if (warp == 0 && lane < 4) {
-    int32_t ws = s_warp_sums[lane];
+    int32_t ws = (lane < num_warps_e) ? s_warp_sums[lane] : 0;
 #pragma unroll
     for (int32_t s = 1; s < 4; s *= 2) {
       int32_t const y = __shfl_up_sync(0xFu, ws, s);
@@ -302,13 +317,13 @@ __global__ void __launch_bounds__(kBlockThreads) route_metadata_lowm_kernel(
   }
   __syncthreads();
 
-  if (threadIdx.x < static_cast<uint32_t>(kNumExperts)) {
+  if (threadIdx.x < static_cast<uint32_t>(num_local)) {
     int32_t const base = s_expert_start[threadIdx.x] + (warp ? s_warp_sums[warp - 1] : 0);
     s_expert_start[threadIdx.x] = base;
     offsets[threadIdx.x] = base;
     if (threadIdx.x == 0) {
-      s_expert_start[kNumExperts] = s_warp_sums[3];
-      offsets[kNumExperts] = s_warp_sums[3];
+      s_expert_start[num_local] = s_warp_sums[num_warps_e - 1];
+      offsets[num_local] = s_warp_sums[num_warps_e - 1];
     }
   }
   __syncthreads();
@@ -333,11 +348,12 @@ __global__ void __launch_bounds__(kBlockThreads) route_metadata_lowm_kernel(
  * \param global_scale Optional scalar (0-D or [1]) FP32 global route multiplier.
  * \param ids Output [T, 8] int32 selected expert IDs.
  * \param weights Output [T, 8] FP32 routing weights.
- * \param src2dst Output [T * 8] int32 source-to-sorted mapping.
+ * \param src2dst Output [T * 8] int32 source-to-sorted mapping (-1 for non-local experts).
  * \param dst2src Output [T * 8] int32 sorted-to-source mapping.
  * \param gammas Output [T * 8] FP32 sorted routing weights.
- * \param offsets Output [129] int32 CSR expert row offsets.
+ * \param offsets Output [num_local + 1] int32 CSR expert row offsets.
  * \param route_scale Route scale multiplier.
+ * \param expert_start First global expert ID owned by this rank.
  */
 inline void route_topk_meta_lowm(
     tvm::ffi::TensorView partials,
@@ -349,10 +365,12 @@ inline void route_topk_meta_lowm(
     tvm::ffi::TensorView dst2src,
     tvm::ffi::TensorView gammas,
     tvm::ffi::TensorView offsets,
-    double route_scale) {
+    double route_scale,
+    int64_t expert_start) {
   auto G = host::SymbolicSize{"groups"};
   auto T = host::SymbolicSize{"tokens"};
   auto N = host::SymbolicSize{"routed_rows"};
+  auto off_len = host::SymbolicSize{"experts_plus_1"};
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
   host::TensorMatcher({G, T, kNumExperts})  //
@@ -374,14 +392,19 @@ inline void route_topk_meta_lowm(
   host::TensorMatcher({T, kTopK}).with_dtype<fp32_t>().with_device(device).verify(weights);
   host::TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(src2dst).verify(dst2src);
   host::TensorMatcher({N}).with_dtype<fp32_t>().with_device(device).verify(gammas);
-  host::TensorMatcher({kNumExperts + 1}).with_dtype<int32_t>().with_device(device).verify(offsets);
+  host::TensorMatcher({off_len}).with_dtype<int32_t>().with_device(device).verify(offsets);
 
   int64_t const groups = G.unwrap();
   int64_t const tokens = T.unwrap();
+  int64_t const num_local = off_len.unwrap() - 1;
   CHECK_HOST(groups >= 1 && groups <= std::numeric_limits<int32_t>::max())
       << "route_topk_meta_lowm: invalid groups " << groups;
   CHECK_HOST(tokens >= 0 && tokens <= 16) << "route_topk_meta_lowm: requires 0 <= T <= 16, got " << tokens;
   CHECK_HOST(N.unwrap() == tokens * kTopK) << "route_topk_meta_lowm: routed row count mismatch";
+  CHECK_HOST(num_local > 0 && num_local <= kNumExperts && (num_local % 32) == 0)
+      << "route_topk_meta_lowm: invalid num_local " << num_local;
+  CHECK_HOST(expert_start >= 0 && expert_start + num_local <= kNumExperts)
+      << "route_topk_meta_lowm: invalid expert_start " << expert_start;
   if (tokens == 0) return;
 
   float const* bias_ptr = bias.has_value() ? static_cast<float const*>(bias.value().data_ptr()) : nullptr;
@@ -401,7 +424,9 @@ inline void route_topk_meta_lowm(
             static_cast<int32_t*>(offsets.data_ptr()),
             static_cast<float>(route_scale),
             static_cast<int32_t>(groups),
-            static_cast<int32_t>(tokens));
+            static_cast<int32_t>(tokens),
+            static_cast<int32_t>(expert_start),
+            static_cast<int32_t>(num_local));
   } else {
     host::LaunchKernel(1, 512, device.unwrap())
         .enable_pdl(true)(
@@ -417,18 +442,21 @@ inline void route_topk_meta_lowm(
             static_cast<int32_t*>(offsets.data_ptr()),
             static_cast<float>(route_scale),
             static_cast<int32_t>(groups),
-            static_cast<int32_t>(tokens));
+            static_cast<int32_t>(tokens),
+            static_cast<int32_t>(expert_start),
+            static_cast<int32_t>(num_local));
   }
 }
 
 /**
- * \brief Single-CTA stable counting sort producing routing metadata for 128 experts.
- * \param ids Flat [N] int32 expert IDs in [0, 128).
+ * \brief Single-CTA stable counting sort producing routing metadata for local experts.
+ * \param ids Flat [N] int32 global expert IDs.
  * \param weights Flat [N] FP32 routing weights.
- * \param src2dst Output [N] int32 source-to-sorted mapping.
+ * \param src2dst Output [N] int32 source-to-sorted mapping (-1 for non-local experts).
  * \param dst2src Output [N] int32 sorted-to-source mapping.
  * \param gammas Output [N] FP32 sorted routing weights.
- * \param offsets Output [129] int32 CSR expert row offsets.
+ * \param offsets Output [num_local + 1] int32 CSR expert row offsets.
+ * \param expert_start First global expert ID owned by this rank.
  */
 inline void route_metadata_lowm(
     tvm::ffi::TensorView ids,
@@ -436,16 +464,23 @@ inline void route_metadata_lowm(
     tvm::ffi::TensorView src2dst,
     tvm::ffi::TensorView dst2src,
     tvm::ffi::TensorView gammas,
-    tvm::ffi::TensorView offsets) {
+    tvm::ffi::TensorView offsets,
+    int64_t expert_start) {
   auto N = host::SymbolicSize{"routed_rows"};
+  auto off_len = host::SymbolicSize{"experts_plus_1"};
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
   host::TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(ids).verify(src2dst).verify(dst2src);
   host::TensorMatcher({N}).with_dtype<fp32_t>().with_device(device).verify(weights).verify(gammas);
-  host::TensorMatcher({kNumExperts + 1}).with_dtype<int32_t>().with_device(device).verify(offsets);
+  host::TensorMatcher({off_len}).with_dtype<int32_t>().with_device(device).verify(offsets);
 
   int64_t const n = N.unwrap();
+  int64_t const num_local = off_len.unwrap() - 1;
   CHECK_HOST(n >= 0 && n <= 512) << "route_metadata_lowm: requires 0 <= n <= 512, got " << n;
+  CHECK_HOST(num_local > 0 && num_local <= kNumExperts && (num_local % 32) == 0)
+      << "route_metadata_lowm: invalid num_local " << num_local;
+  CHECK_HOST(expert_start >= 0 && expert_start <= std::numeric_limits<int32_t>::max())
+      << "route_metadata_lowm: invalid expert_start " << expert_start;
   if (n == 0) return;
 
   if (n <= 256) {
@@ -458,7 +493,9 @@ inline void route_metadata_lowm(
             static_cast<int32_t*>(dst2src.data_ptr()),
             static_cast<float*>(gammas.data_ptr()),
             static_cast<int32_t*>(offsets.data_ptr()),
-            static_cast<int32_t>(n));
+            static_cast<int32_t>(n),
+            static_cast<int32_t>(expert_start),
+            static_cast<int32_t>(num_local));
   } else {
     host::LaunchKernel(1, 512, device.unwrap())
         .enable_pdl(true)(
@@ -469,7 +506,9 @@ inline void route_metadata_lowm(
             static_cast<int32_t*>(dst2src.data_ptr()),
             static_cast<float*>(gammas.data_ptr()),
             static_cast<int32_t*>(offsets.data_ptr()),
-            static_cast<int32_t>(n));
+            static_cast<int32_t>(n),
+            static_cast<int32_t>(expert_start),
+            static_cast<int32_t>(num_local));
   }
 }
 

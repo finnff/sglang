@@ -624,6 +624,44 @@ __global__ void moe_combine_bf16_kernel(
   device::PDLTriggerSecondary<true>();
 }
 
+template <int32_t kTopK>
+__global__ void moe_combine_f32_kernel(
+    bf16_t const* __restrict__ down_bf16,
+    int32_t const* __restrict__ src2dst,
+    float* __restrict__ out,
+    int32_t T,
+    int32_t H,
+    int32_t down_rows) {
+  int32_t const t = static_cast<int32_t>(blockIdx.x);
+  if (t >= T) return;
+  device::PDLWaitPrimary<true>();
+  __shared__ int32_t s_dst[kTopK];
+  if (threadIdx.x < static_cast<uint32_t>(kTopK)) {
+    s_dst[threadIdx.x] = src2dst[static_cast<int64_t>(t) * kTopK + threadIdx.x];
+  }
+  __syncthreads();
+
+  int32_t const col = static_cast<int32_t>(threadIdx.x) * 8;
+  if (col < H) {
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int32_t k = 0; k < kTopK; ++k) {
+      int32_t const d = s_dst[k];
+      if (static_cast<uint32_t>(d) < static_cast<uint32_t>(down_rows)) {
+        uint4 const raw = *reinterpret_cast<uint4 const*>(down_bf16 + static_cast<int64_t>(d) * H + col);
+        bf16_t const* h = reinterpret_cast<bf16_t const*>(&raw);
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i)
+          acc[i] += __bfloat162float(h[i]);
+      }
+    }
+    float* dst = out + static_cast<int64_t>(t) * H + col;
+    *reinterpret_cast<float4*>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+  }
+  device::PDLTriggerSecondary<true>();
+}
+
 /**
  * \brief SM12x low-M NVFP4 grouped GEMM with fused baseline-faithful BF16 rescaling.
  * \param values Packed E2M1 activations [rows, K / 2] uint8.
@@ -825,6 +863,43 @@ inline void moe_combine_bf16(
           static_cast<bf16_t const*>(down_bf16.data_ptr()),
           static_cast<int32_t const*>(src2dst.data_ptr()),
           static_cast<bf16_t*>(out.data_ptr()),
+          static_cast<int32_t>(tokens),
+          static_cast<int32_t>(hidden),
+          static_cast<int32_t>(rows.unwrap()));
+}
+
+/**
+ * \brief Sum top-8 expert-order BF16 rows per token into FP32 (for EP all-reduce).
+ */
+inline void moe_combine_f32(
+    tvm::ffi::TensorView down_bf16, tvm::ffi::TensorView src2dst, tvm::ffi::TensorView out, int64_t top_k) {
+  auto rows = host::SymbolicSize{"routed_rows"};
+  auto T = host::SymbolicSize{"tokens"};
+  auto H = host::SymbolicSize{"hidden_size"};
+  auto map_len = host::SymbolicSize{"src2dst_len"};
+  auto device = host::SymbolicDevice{};
+  device.set_options<kDLCUDA>();
+
+  host::TensorMatcher({rows, H}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(down_bf16);
+  host::TensorMatcher({map_len}).with_dtype<int32_t>().with_device(device).verify(src2dst);
+  host::TensorMatcher({T, H}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(out);
+
+  int64_t const tokens = T.unwrap();
+  int64_t const hidden = H.unwrap();
+  CHECK_HOST(top_k == 8) << "moe_combine_f32: requires top_k == 8, got " << top_k;
+  CHECK_HOST(map_len.unwrap() == tokens * top_k) << "moe_combine_f32: src2dst length mismatch";
+  CHECK_HOST(rows.unwrap() == map_len.unwrap()) << "moe_combine_f32: down_bf16 rows (" << rows.unwrap()
+                                                << ") must equal src2dst length (" << map_len.unwrap() << ")";
+  CHECK_HOST(hidden > 0 && hidden % 8 == 0 && hidden / 8 <= 1024)
+      << "moe_combine_f32: requires 0 < H <= 8192 and H % 8 == 0, got " << hidden;
+  if (tokens == 0) return;
+
+  host::LaunchKernel(static_cast<uint32_t>(tokens), static_cast<uint32_t>(hidden / 8), device.unwrap())
+      .enable_pdl(true)(
+          moe_combine_f32_kernel<8>,
+          static_cast<bf16_t const*>(down_bf16.data_ptr()),
+          static_cast<int32_t const*>(src2dst.data_ptr()),
+          static_cast<float*>(out.data_ptr()),
           static_cast<int32_t>(tokens),
           static_cast<int32_t>(hidden),
           static_cast<int32_t>(rows.unwrap()));

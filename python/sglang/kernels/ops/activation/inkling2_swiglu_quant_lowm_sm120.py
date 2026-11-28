@@ -29,9 +29,9 @@ def _swiglu_quant_module(intermediate_size: int):
 
 def nvfp4_swiglu_quant_bf16_lowm(w13_bf16, gammas, offsets, gate_cap, up_cap):
     experts = offsets.numel() - 1
-    if experts != _NUM_EXPERTS:
+    if experts <= 0 or experts > _NUM_EXPERTS:
         raise ValueError(
-            f"nvfp4_swiglu_quant_bf16_lowm requires {_NUM_EXPERTS} experts, "
+            f"nvfp4_swiglu_quant_bf16_lowm requires 1..{_NUM_EXPERTS} experts, "
             f"got {experts}"
         )
     rows, two_n = w13_bf16.shape

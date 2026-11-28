@@ -30,10 +30,10 @@ def _gemm_module():
 def nvfp4_expert_matmul_lowm_scaled(
     values, scales, weight, weight_scales, offsets, x_amax, w_amax, w_denom
 ):
-    if offsets.numel() != _NUM_EXPERTS + 1:
+    num_experts = offsets.numel() - 1
+    if num_experts <= 0 or num_experts > 256 or num_experts != weight.shape[0]:
         raise ValueError(
-            f"nvfp4_expert_matmul_lowm_scaled requires {_NUM_EXPERTS} experts, "
-            f"got {offsets.numel() - 1}"
+            f"nvfp4_expert_matmul_lowm_scaled invalid experts {num_experts} for weight {weight.shape[0]}"
         )
     out = torch.empty(
         (values.shape[0], weight.shape[1]), dtype=torch.bfloat16, device=values.device
@@ -55,10 +55,10 @@ def nvfp4_expert_matmul_lowm_scaled(
 
 
 def mxfp8_expert_matmul_lowm(values, scales_cute_t, weight, weight_scales_raw, offsets):
-    if offsets.numel() != _NUM_EXPERTS + 1:
+    num_experts = offsets.numel() - 1
+    if num_experts <= 0 or num_experts > 256 or num_experts != weight.shape[0]:
         raise ValueError(
-            f"mxfp8_expert_matmul_lowm requires {_NUM_EXPERTS} experts, "
-            f"got {offsets.numel() - 1}"
+            f"mxfp8_expert_matmul_lowm invalid experts {num_experts} for weight {weight.shape[0]}"
         )
     out = torch.empty(
         (values.shape[0], weight.shape[1]), dtype=torch.bfloat16, device=values.device

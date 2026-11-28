@@ -112,7 +112,9 @@ __global__ void __launch_bounds__((K / 16) * 4) nvfp4_quant_dedup_lowm_kernel(
     uint8_t* __restrict__ values,
     uint8_t* __restrict__ x_scales,
     float* __restrict__ x_amax,
-    int32_t T) {
+    int32_t T,
+    int32_t expert_start,
+    int32_t num_experts) {
   constexpr int32_t kScaleK = K / 16;
   constexpr int32_t kThreads = kScaleK * 4;
   static_assert(K % 128 == 0 && kThreads % 32 == 0 && kThreads <= 1024);
@@ -124,9 +126,9 @@ __global__ void __launch_bounds__((K / 16) * 4) nvfp4_quant_dedup_lowm_kernel(
   __shared__ int64_t s_scale_row_off[2][kTopK];
 
   device::PDLWaitPrimary<true>();
-  load_offsets(offsets, kNumExperts, s_offsets);
+  load_offsets(offsets, num_experts, s_offsets);
   int32_t const max_rows = T * kTopK;
-  int32_t const total_routed = (s_offsets[kNumExperts] < max_rows) ? s_offsets[kNumExperts] : max_rows;
+  int32_t const total_routed = (s_offsets[num_experts] < max_rows) ? s_offsets[num_experts] : max_rows;
 
   int32_t const block = static_cast<int32_t>(threadIdx.x >> 2);
   int32_t const part = static_cast<int32_t>(threadIdx.x & 3);
@@ -138,8 +140,8 @@ __global__ void __launch_bounds__((K / 16) * 4) nvfp4_quant_dedup_lowm_kernel(
   for (int32_t t = static_cast<int32_t>(blockIdx.x); t < T; t += static_cast<int32_t>(gridDim.x), parity ^= 1) {
     if (threadIdx.x < static_cast<uint32_t>(kTopK)) {
       int32_t const dst = src2dst[static_cast<int64_t>(t) * kTopK + threadIdx.x];
-      int32_t const e = ids[static_cast<int64_t>(t) * kTopK + threadIdx.x];
-      bool const valid = (static_cast<uint32_t>(e) < static_cast<uint32_t>(kNumExperts)) &&
+      int32_t const e = ids[static_cast<int64_t>(t) * kTopK + threadIdx.x] - expert_start;
+      bool const valid = (static_cast<uint32_t>(e) < static_cast<uint32_t>(num_experts)) &&
                          (static_cast<uint32_t>(dst) < static_cast<uint32_t>(total_routed));
       if (valid) {
         int32_t const local_r = dst - s_offsets[e];
@@ -215,7 +217,8 @@ __global__ void __launch_bounds__((N / 16) * 4) nvfp4_swiglu_quant_bf16_lowm_ker
     uint8_t* __restrict__ x_scales,
     float* __restrict__ act_amax,
     float gate_cap,
-    float up_cap) {
+    float up_cap,
+    int32_t num_experts) {
   constexpr int32_t kScaleK = N / 16;
   constexpr int32_t kThreads = kScaleK * 4;
   static_assert(N % 128 == 0 && kThreads % 32 == 0 && kThreads <= 1024);
@@ -226,20 +229,20 @@ __global__ void __launch_bounds__((N / 16) * 4) nvfp4_swiglu_quant_bf16_lowm_ker
   __shared__ int64_t s_scale_row_off[2];
 
   device::PDLWaitPrimary<true>();
-  load_offsets(offsets, kNumExperts, s_offsets);
+  load_offsets(offsets, num_experts, s_offsets);
 
   int32_t const block = static_cast<int32_t>(threadIdx.x >> 2);
   int32_t const part = static_cast<int32_t>(threadIdx.x & 3);
   int32_t const scale_atom_off = (block >> 2) * 512;
   int32_t const val_block_off = block * 8;
   bool const write_scale4 = ((threadIdx.x & 15) == 0);
-  int32_t const total_rows = s_offsets[kNumExperts];
+  int32_t const total_rows = s_offsets[num_experts];
   int32_t parity = 0;
 
   for (int32_t row = static_cast<int32_t>(blockIdx.x); row < total_rows;
        row += static_cast<int32_t>(gridDim.x), parity ^= 1) {
     if (threadIdx.x == 0) {
-      int32_t const expert = row_expert(s_offsets, kNumExperts, row);
+      int32_t const expert = row_expert(s_offsets, num_experts, row);
       int32_t const local_r = row - s_offsets[expert];
       s_scale_row_off[parity] = scale_base(s_offsets, expert, kScaleK) +
                                 static_cast<int64_t>(local_r >> 7) * (kScaleK / 4) * 512 + (local_r & 31) * 16 +
@@ -292,12 +295,13 @@ __global__ void __launch_bounds__((N / 16) * 4) nvfp4_swiglu_quant_bf16_lowm_ker
  * \note Leaves 128-row per-expert scale tails unzeroed; only safe for predicated consumers
  *       such as nvfp4_gemm_lowm_scaled.
  * \param x Input [T, K] BF16 token activations.
- * \param ids Flat [T * 8] int32 expert IDs.
- * \param src2dst Flat [T * 8] int32 token-slot to expert-order row indices.
- * \param offsets [129] int32 CSR expert row offsets.
+ * \param ids Flat [T * 8] int32 global expert IDs.
+ * \param src2dst Flat [T * 8] int32 token-slot to expert-order row indices (-1 for non-local).
+ * \param offsets [num_experts + 1] int32 CSR expert row offsets.
  * \param values Output [T * 8, K / 2] uint8 packed E2M1 values.
  * \param x_scales Output [scale_rows, K / 16] uint8 swizzled E4M3 block scales.
  * \param x_amax Output [T * 8] FP32 per-row absmax.
+ * \param expert_start First global expert ID owned by this rank.
  */
 template <int32_t K>
 inline void nvfp4_quant_dedup_lowm(
@@ -307,15 +311,17 @@ inline void nvfp4_quant_dedup_lowm(
     tvm::ffi::TensorView offsets,
     tvm::ffi::TensorView values,
     tvm::ffi::TensorView x_scales,
-    tvm::ffi::TensorView x_amax) {
+    tvm::ffi::TensorView x_amax,
+    int64_t expert_start) {
   auto T = host::SymbolicSize{"tokens"};
   auto rows = host::SymbolicSize{"routed_rows"};
   auto scale_rows = host::SymbolicSize{"scale_rows"};
+  auto off_len = host::SymbolicSize{"experts_plus_1"};
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
   host::TensorMatcher({T, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(8).verify(x);
   host::TensorMatcher({rows}).with_dtype<int32_t>().with_device(device).verify(ids).verify(src2dst);
-  host::TensorMatcher({kNumExperts + 1}).with_dtype<int32_t>().with_device(device).verify(offsets);
+  host::TensorMatcher({off_len}).with_dtype<int32_t>().with_device(device).verify(offsets);
   host::TensorMatcher({rows, K / 2}).with_dtype<uint8_t>().with_device(device).ensure_alignment(8).verify(values);
   host::TensorMatcher({scale_rows, K / 16})  //
       .with_dtype<uint8_t>()
@@ -326,10 +332,15 @@ inline void nvfp4_quant_dedup_lowm(
 
   int64_t const tokens = T.unwrap();
   int64_t const num_rows = rows.unwrap();
+  int64_t const num_experts = off_len.unwrap() - 1;
   CHECK_HOST(tokens >= 0 && tokens <= std::numeric_limits<int32_t>::max())
       << "nvfp4_quant_dedup_lowm: invalid token count " << tokens;
   CHECK_HOST(num_rows == tokens * kTopK) << "nvfp4_quant_dedup_lowm: rows must equal tokens * 8";
-  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * int64_t{kNumExperts}, 128) * 128)
+  CHECK_HOST(num_experts >= 1 && num_experts <= kNumExperts)
+      << "nvfp4_quant_dedup_lowm: invalid num_experts " << num_experts;
+  CHECK_HOST(expert_start >= 0 && expert_start <= std::numeric_limits<int32_t>::max())
+      << "nvfp4_quant_dedup_lowm: invalid expert_start " << expert_start;
+  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * num_experts, 128) * 128)
       << "nvfp4_quant_dedup_lowm: insufficient scale rows " << scale_rows.unwrap();
   if (tokens == 0) return;
 
@@ -344,7 +355,9 @@ inline void nvfp4_quant_dedup_lowm(
           static_cast<uint8_t*>(values.data_ptr()),
           static_cast<uint8_t*>(x_scales.data_ptr()),
           static_cast<float*>(x_amax.data_ptr()),
-          static_cast<int32_t>(tokens));
+          static_cast<int32_t>(tokens),
+          static_cast<int32_t>(expert_start),
+          static_cast<int32_t>(num_experts));
 }
 
 /**
@@ -353,7 +366,7 @@ inline void nvfp4_quant_dedup_lowm(
  *       such as nvfp4_gemm_lowm_scaled.
  * \param w13_bf16 Input [rows, 2 * N] BF16 interleaved (gate, up) activations.
  * \param gammas Input [rows] FP32 sorted routing weights.
- * \param offsets [129] int32 CSR expert row offsets.
+ * \param offsets [num_experts + 1] int32 CSR expert row offsets.
  * \param values Output [rows, N / 2] uint8 packed E2M1 values.
  * \param x_scales Output [scale_rows, N / 16] uint8 swizzled E4M3 block scales.
  * \param act_amax Output [rows] FP32 per-row absmax.
@@ -374,6 +387,7 @@ inline void nvfp4_swiglu_quant_bf16_lowm(
     int64_t sm_count) {
   auto rows = host::SymbolicSize{"routed_rows"};
   auto scale_rows = host::SymbolicSize{"scale_rows"};
+  auto off_len = host::SymbolicSize{"experts_plus_1"};
   auto device = host::SymbolicDevice{};
   device.set_options<kDLCUDA>();
   host::TensorMatcher({rows, 2 * N})  //
@@ -382,7 +396,7 @@ inline void nvfp4_swiglu_quant_bf16_lowm(
       .ensure_alignment(16)
       .verify(w13_bf16);
   host::TensorMatcher({rows}).with_dtype<fp32_t>().with_device(device).verify(gammas).verify(act_amax);
-  host::TensorMatcher({kNumExperts + 1}).with_dtype<int32_t>().with_device(device).verify(offsets);
+  host::TensorMatcher({off_len}).with_dtype<int32_t>().with_device(device).verify(offsets);
   host::TensorMatcher({rows, N / 2}).with_dtype<uint8_t>().with_device(device).ensure_alignment(8).verify(values);
   host::TensorMatcher({scale_rows, N / 16})  //
       .with_dtype<uint8_t>()
@@ -391,10 +405,13 @@ inline void nvfp4_swiglu_quant_bf16_lowm(
       .verify(x_scales);
 
   int64_t const num_rows = rows.unwrap();
+  int64_t const num_experts = off_len.unwrap() - 1;
   CHECK_HOST(num_rows >= 0 && num_rows <= std::numeric_limits<int32_t>::max())
       << "nvfp4_swiglu_quant_bf16_lowm: invalid row count " << num_rows;
+  CHECK_HOST(num_experts >= 1 && num_experts <= kNumExperts)
+      << "nvfp4_swiglu_quant_bf16_lowm: invalid num_experts " << num_experts;
   CHECK_HOST(sm_count > 0) << "nvfp4_swiglu_quant_bf16_lowm: sm_count must be positive, got " << sm_count;
-  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * int64_t{kNumExperts}, 128) * 128)
+  CHECK_HOST(scale_rows.unwrap() >= host::div_ceil(num_rows + 127 * num_experts, 128) * 128)
       << "nvfp4_swiglu_quant_bf16_lowm: insufficient scale rows " << scale_rows.unwrap();
   if (num_rows == 0) return;
 
@@ -411,7 +428,8 @@ inline void nvfp4_swiglu_quant_bf16_lowm(
           static_cast<uint8_t*>(x_scales.data_ptr()),
           static_cast<float*>(act_amax.data_ptr()),
           static_cast<float>(gate_cap),
-          static_cast<float>(up_cap));
+          static_cast<float>(up_cap),
+          static_cast<int32_t>(num_experts));
 }
 
 }  // namespace sglang::inkling2_moe_nvfp4_quant_sm120

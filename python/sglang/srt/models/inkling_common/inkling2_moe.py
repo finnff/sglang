@@ -6,8 +6,11 @@ from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120 import (
     nvfp4_swiglu_quant_bf16_lowm,
 )
@@ -82,6 +85,73 @@ from sglang.srt.runtime_context import (
 )
 
 BF16_COMBINE_MIN_TOKENS = 512
+
+
+@triton.jit
+def _compact_ep_route_kernel(
+    Src2Dst,
+    Dst2Src,
+    Gammas,
+    Offsets,
+    Src2DstOut,
+    Dst2SrcOut,
+    GammasOut,
+    OffsetsOut,
+    n,
+    num_local: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    pid = tl.program_id(0)
+    lo = tl.load(Offsets)
+    hi = tl.load(Offsets + num_local)
+    cnt = hi - lo
+    if pid == 0:
+        e = tl.arange(0, BLOCK_E)
+        em = e <= num_local
+        tl.store(OffsetsOut + e, tl.load(Offsets + e, em, other=0) - lo, em)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    d = tl.load(Src2Dst + offs, mask, other=-1)
+    in_rank = (d >= lo) & (d < hi)
+    tl.store(Src2DstOut + offs, tl.where(in_rank, d - lo, -1), mask)
+    valid_loc = offs < cnt
+    src = tl.load(Dst2Src + lo + offs, valid_loc, other=0)
+    gam = tl.load(Gammas + lo + offs, valid_loc, other=0.0)
+    tl.store(Dst2SrcOut + offs, src, mask)
+    tl.store(GammasOut + offs, gam, mask)
+
+
+def _compact_ep_route_launch(src2dst, dst2src, gammas, offsets, num_local):
+    n = dst2src.numel()
+    src2dst_out = torch.empty_like(src2dst)
+    dst2src_out = torch.empty_like(dst2src)
+    gammas_out = torch.empty_like(gammas)
+    offsets_out = torch.empty_like(offsets)
+    pdl = is_arch_support_pdl()
+    block = 256
+    _compact_ep_route_kernel[(max(1, triton.cdiv(n, block)),)](
+        src2dst,
+        dst2src,
+        gammas,
+        offsets,
+        src2dst_out,
+        dst2src_out,
+        gammas_out,
+        offsets_out,
+        n,
+        num_local,
+        triton.next_power_of_2(num_local + 1),
+        block,
+        pdl,
+        num_warps=4,
+        **({"launch_pdl": True} if pdl else {}),
+    )
+    return src2dst_out, dst2src_out, gammas_out, offsets_out
 
 
 def _capped_swiglu(gate_up, gammas, gate_cap, up_cap, offsets=None):
@@ -289,12 +359,11 @@ class Inkling2Experts(nn.Module):
             torch.get_default_dtype()
         }
         self._lacks_routed_kernels = bool(quantized) and self._routed_kernels is None
-        # SM120 NVFP4 and MXFP8 experts use the SM120 block-scaled grouped GEMMs,
-        # whose activation scale layouts assume local rows start at row 0 and, for
-        # MXFP8, pack four 32-wide scale blocks per word.
+        # SM120 NVFP4 and MXFP8 experts use the SM120 block-scaled grouped GEMMs.
+        # For EP > 1, local rows are compacted/indexed to start at row 0.
         self.native_sm120 = (
             platform.is_sm120
-            and self.ep_size == 1
+            and self.tp_size == 1
             and self._routed_kernels is not None
             and experts_sm120.can_quantize(
                 widths=(config.hidden_size, intermediate), experts=num_experts
@@ -352,7 +421,7 @@ class Inkling2Experts(nn.Module):
         return self.mega is not None and (low > high or self.mega.min_tokens <= low)
 
     def prepare_routed_exchange(self):
-        if self.ep_size == 1 or self.use_marlin:
+        if self.ep_size == 1 or self.use_marlin or self.native_sm120:
             return
         group, hidden = get_parallel().moe_ep_group, self.w2_weight.shape[1]
         routed_tokens = self.max_routed_ids // self.top_k
@@ -621,6 +690,10 @@ class Inkling2Experts(nn.Module):
             self.w2_cute_scale = mxfp8_weight_scales(
                 self.w2_scale, out=self.w2_cute_scale
             )
+        if self.ep_size > 1 and self.w13_weight.is_cuda:
+            self._identity = torch.arange(
+                1 << 17, dtype=torch.int32, device=self.w13_weight.device
+            )
 
     def forward(self, x, weights, ids, combine=True):
         if x.shape[0] == 0:
@@ -866,9 +939,10 @@ class Inkling2Experts(nn.Module):
 
     def _forward_sm120_lowm(self, x, ids, src2dst, dst2src, gammas, offsets, combine):
         x_c = x.contiguous()
+        expert_start = self.ep_rank * self.w13_weight.shape[0]
         if self._routed_kernels == torch.uint8:
             values, scales, amax = moe_lowm_sm120.nvfp4_quant_dedup_lowm(
-                x_c, ids, src2dst, offsets
+                x_c, ids, src2dst, offsets, expert_start=expert_start
             )
             gate_up = nvfp4_expert_matmul_lowm_scaled(
                 values,
@@ -912,25 +986,35 @@ class Inkling2Experts(nn.Module):
             down = mxfp8_expert_matmul_lowm(
                 values, scales, self.w2_weight, self.w2_scale, offsets
             )
+        if self.ep_size > 1:
+            partial = moe_lowm_sm120.moe_combine_f32(down, src2dst, 8)
+            combined = get_parallel().moe_ep_group.all_reduce(partial)
+            if not combine:
+                return RoutedOutput(combined, self._identity[: x.shape[0]], 1)
+            return combined.to(x.dtype)
         if not combine:
             return RoutedOutput(down, src2dst, 8)
         return moe_lowm_sm120.moe_combine_bf16(down, src2dst, 8)
 
     def _forward_sm120(self, x, weights, ids, combine):
-        """SM120 NVFP4 or MXFP8 experts on rows in expert order (single EP rank):
+        """SM120 NVFP4 or MXFP8 experts on rows in expert order (EP >= 1):
         routed quantization into the SM120 grouped GEMMs, then the per-token sum of
-        the (scaled) rows."""
+        the (scaled) rows, all-reduced across EP ranks when ep_size > 1."""
         tokens, top_k = ids.shape
+        num_local = self.w13_weight.shape[0]
         if moe_lowm_sm120.can_use_lowm_moe(
             tokens,
-            self.num_global_experts,
+            num_local,
             top_k,
             x.shape[1],
             self.output_sizes["w13"] // 2,
             x.device,
         ):
             src2dst, dst2src, gammas, offsets = moe_lowm_sm120.route_metadata_lowm(
-                ids, weights, self.num_global_experts
+                ids,
+                weights,
+                num_experts=num_local,
+                expert_start=self.ep_rank * num_local,
             )
             return self._forward_sm120_lowm(
                 x, ids, src2dst, dst2src, gammas, offsets, combine
@@ -954,35 +1038,44 @@ class Inkling2Experts(nn.Module):
                 top_k=top_k,
             )
             scales = None
-        out = routed_partial(down, offsets, src2dst, top_k, nvfp4_scales=scales).to(
-            x.dtype
-        )
+        partial = routed_partial(down, offsets, src2dst, top_k, nvfp4_scales=scales)
+        if self.ep_size > 1:
+            combined = get_parallel().moe_ep_group.all_reduce(partial)
+            if not combine:
+                return RoutedOutput(combined, self._identity[:tokens], 1)
+            return combined.to(x.dtype)
+        out = partial.to(x.dtype)
         return out if combine else RoutedOutput(out, None, 0)
 
     def _sm120_route(self, ids, weights):
         """(src2dst, dst2src, FP32 gammas in sorted order, expert offsets) of the
-        routed rows of this single EP rank."""
+        routed rows of this EP rank, shifted so local rows start at 0."""
+        num_local = self.w13_weight.shape[0]
+        start = self.ep_rank * num_local
         flat = ids.flatten()
         if flat.numel() <= ROUTE_MAX_IDS:
             src2dst, dst2src, gammas, _, offsets, *_ = route_metadata(
                 flat,
                 weights.flatten(),
-                0,
-                self.num_global_experts,
+                start,
+                num_local,
                 self.num_global_experts,
             )
-            return src2dst, dst2src, gammas, offsets
-        sorted_ids, dst2src = torch.sort(flat.to(torch.int16), stable=True)
-        dst2src = dst2src.int()
-        _, offsets, _, _ = compute_grouped_gemm_metadata(
-            sorted_ids, self.num_global_experts, block_size_m=128
-        )
-        return (
-            get_src2dst(dst2src),
-            dst2src,
-            weights.flatten().float()[dst2src],
-            offsets,
-        )
+        else:
+            sorted_ids, dst2src = torch.sort(flat.to(torch.int16), stable=True)
+            dst2src = dst2src.int()
+            _, offsets, _, _ = compute_grouped_gemm_metadata(
+                sorted_ids, self.num_global_experts, block_size_m=128
+            )
+            if self.ep_size > 1:
+                offsets = offsets[start : start + num_local + 1].contiguous()
+            src2dst = get_src2dst(dst2src)
+            gammas = weights.flatten().float()[dst2src]
+        if start > 0:
+            src2dst, dst2src, gammas, offsets = _compact_ep_route_launch(
+                src2dst, dst2src, gammas, offsets, num_local
+            )
+        return src2dst, dst2src, gammas, offsets
 
     def _sm120_nvfp4(self, x, dst2src, gammas, offsets, top_k, tokens):
         values, scales, amax = experts_sm120.nvfp4_routed_quantize(
@@ -1312,6 +1405,7 @@ class Inkling2MoE(nn.Module):
         With total_tokens, x holds only local_input_rows(total_tokens, combine)."""
         if x.shape[0] == 0:
             return x
+        num_local = self.experts.w13_weight.shape[0]
         if (
             self.experts.native_sm120
             and total_tokens is None
@@ -1319,7 +1413,7 @@ class Inkling2MoE(nn.Module):
             and x.shape[0] <= moe_lowm_sm120.LOWM_FUSED_ROUTE_MAX_TOKENS
             and moe_lowm_sm120.can_use_lowm_moe(
                 x.shape[0],
-                self.experts.num_global_experts,
+                num_local,
                 self.gate.topk,
                 x.shape[1],
                 self.experts.output_sizes["w13"] // 2,
@@ -1334,6 +1428,8 @@ class Inkling2MoE(nn.Module):
                     self.gate.bias,
                     self.gate.route_scale,
                     self.gate._one,
+                    num_experts=num_local,
+                    expert_start=self.experts.ep_rank * num_local,
                 )
             )
             return self.experts._forward_sm120_lowm(
