@@ -50,6 +50,7 @@ def _softcap_row_argmax_partial_kernel(
     row_stride,
     valid_width,
     softcapping_value,
+    HAS_SOFTCAP: tl.constexpr,
     NSPLIT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -58,11 +59,14 @@ def _softcap_row_argmax_partial_kernel(
     split = tl.program_id(1)
     cols = split * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = cols < valid_width
-    x = tl.load(logits_ptr + row * row_stride + cols, mask=mask, other=0.0)
-    x = x / softcapping_value
-    x = libdevice.tanh(x)
-    x = x * softcapping_value
-    x = tl.where(mask, x, -float("inf"))
+    x = tl.load(logits_ptr + row * row_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    if HAS_SOFTCAP:
+        x = x / softcapping_value
+        x = libdevice.tanh(x)
+        x = x * softcapping_value
+    x = tl.where(mask & (x == x), x, -float("inf"))
     top = tl.max(x, axis=0)
     idx = tl.min(tl.where(x == top, cols, 0x7FFFFFFF), axis=0)
     tl.store(part_val_ptr + row * NSPLIT + split, top)
@@ -136,7 +140,10 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
     assert logits.stride(1) == 1
     assert col_offset + logits.shape[1] < 2**24
     num_rows = logits.shape[0]
-    if not (is_hip() and final_logit_softcapping and logits.dtype == torch.float32):
+    use_split = (
+        is_hip() and final_logit_softcapping and logits.dtype == torch.float32
+    ) or (logits.is_cuda and 0 < num_rows <= 64 and valid_width >= 16384)
+    if not use_split:
         out = torch.empty(num_rows, 2, dtype=torch.float32, device=logits.device)
         _softcap_row_argmax_kernel[(num_rows,)](
             logits,
@@ -150,8 +157,7 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
             num_warps=8,
         )
         return out
-    # ROCm, softcapped fp32 logits: a verify has only bs x block rows; spreading each over
-    # chunks fills the GPU.
+    # Low-row verify has only bs x block rows; spreading each over vocab chunks fills the GPU.
     block = 4096
     nsplit = triton.next_power_of_2(max(1, triton.cdiv(valid_width, block)))
     part_val = torch.empty(num_rows, nsplit, dtype=torch.float32, device=logits.device)
@@ -162,7 +168,8 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
         part_idx,
         logits.stride(0),
         valid_width,
-        final_logit_softcapping,
+        final_logit_softcapping or 1.0,
+        HAS_SOFTCAP=bool(final_logit_softcapping),
         NSPLIT=nsplit,
         BLOCK_SIZE=block,
         num_warps=8,

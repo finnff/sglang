@@ -453,6 +453,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             dp_moe_sync=self._draft_is_moe and get_parallel().attn_dp_enabled,
             acceptance_estimator=self._acceptance_estimator,
         )
+        self._target_logits_processor = self._maybe_defer_target_verify_gather()
         self._verify_epilogue = None
         self._deferred_draft_kv: Optional[DeferredDraftKVStore] = None
         self._sampling_accept_graph: Optional[DsparkSamplingAcceptGraph] = None
@@ -518,6 +519,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 accept_tail_min_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get(),
                 accept_tail_max_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS.get(),
                 deferred_draft_kv=self._deferred_draft_kv,
+                target_lp=self._target_logits_processor,
                 post_fold=(
                     static_epilogue_supported
                     and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
@@ -606,6 +608,39 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if self._is_pd_prefill and not self._draft_is_moe:
             self.draft_model.prune_to_ctx_kv_injection()
+
+    def _maybe_defer_target_verify_gather(self):
+        if (
+            not is_cuda()
+            or get_parallel().tp_size <= 1
+            or get_parallel().attn_dp_enabled
+            or self._simulated_correct_len is not None
+        ):
+            return None
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+
+        processors = [
+            module
+            for module in self.target_worker.model_runner.model.modules()
+            if isinstance(module, LogitsProcessor)
+        ]
+        if len(processors) != 1:
+            return None
+        lp = processors[0]
+        if not (
+            lp.do_tensor_parallel_all_gather
+            and not lp.use_attn_tp_group
+            and not lp.do_tensor_parallel_all_gather_dp_attn
+            and not lp.return_full_logits
+        ):
+            return None
+        lp.defer_verify_gather = True
+        lp.defer_plain_gather = True
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DSpark target verify gather deferred (sharded greedy/sampling accept)."
+            )
+        return lp
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
@@ -1246,27 +1281,78 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        verify.build_grammar_mask(
-            grammar_tree, logits_output=logits_output, barrier=grammar_barrier
-        )
-        target_logits = logits_output.next_token_logits
-        # Without sampling info (a simulated greedy accept drops it), nothing
-        # adjusts the logits: the drop requires a route that adjusts nothing.
-        if sampling_info is not None:
-            # run_compact scatters its rows back to (bs * chain_len), so the rows
-            # line up with the verify ids on both verify paths.
-            target_logits, sampling_info = verify.adjust(
-                target_logits, verify_ids_2d, positions=verify_window.positions_2d
-            )
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
             fold_eligible
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        target_predict = None
+        target_sharded = False
+        target_lp = self._target_logits_processor
+        if target_lp is not None and target_lp.is_deferred_shard(
+            logits_output.next_token_logits
+        ):
+            can_skip_greedy = (
+                not batch.return_logprob
+                and not verify.route.adjusts_logits
+                and (
+                    sampling_info is None
+                    or (
+                        sampling_info.is_all_greedy
+                        and sampling_info.sampling_mask_batch_indices is None
+                    )
+                )
+            )
+            can_skip_sampled = (
+                not can_skip_greedy
+                and not batch.return_logprob
+                and not verify.route.adjusts_logits
+                and not verify.route.need_truncated_sampling
+                and sampling_info is not None
+                and not sampling_info.is_any_greedy
+                and sampling_info.sampling_mask_batch_indices is None
+                and self._sharded_accept
+                and not get_spec().speculative_use_block_verification
+                and draft_block.vocab_shard is not None
+                and not draft_block.greedy_draft
+            )
+            if can_skip_greedy:
+                if not folded_accept:
+                    target_predict = target_lp.deferred_argmax(
+                        logits_output.next_token_logits
+                    )
+            elif can_skip_sampled:
+                target_sharded = True
+            else:
+                logits_output.next_token_logits = target_lp.finish_deferred_gather(
+                    logits_output.next_token_logits
+                )
+        verify.build_grammar_mask(
+            grammar_tree, logits_output=logits_output, barrier=grammar_barrier
+        )
+        target_logits = logits_output.next_token_logits
+        # Without sampling info (a simulated greedy accept drops it), nothing
+        # adjusts the logits: the drop requires a route that adjusts nothing.
+        if (
+            sampling_info is not None
+            and target_predict is None
+            and not target_sharded
+            and not (
+                folded_accept
+                and target_lp is not None
+                and target_lp.is_deferred_shard(target_logits)
+            )
+        ):
+            # run_compact scatters its rows back to (bs * chain_len), so the rows
+            # line up with the verify ids on both verify paths.
+            target_logits, sampling_info = verify.adjust(
+                target_logits, verify_ids_2d, positions=verify_window.positions_2d
+            )
         region_accept = None
         if (
             not folded_accept
+            and not target_sharded
             and can_run_cuda_graph
             and not run_compact
             and self._sampling_graph_eligible(
@@ -1302,6 +1388,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                target_predict=target_predict,
+                target_sharded=target_sharded,
             )
         verify.commit(
             VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),

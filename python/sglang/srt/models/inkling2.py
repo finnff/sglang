@@ -7,9 +7,17 @@ from torch import nn
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
+from sglang.kernels.ops.sampling.softcap_row_argmax import (
+    merge_row_argmax_shards,
+    softcap_row_argmax,
+)
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
+)
+from sglang.srt.distributed.device_communicators.vocab_gather import (
+    NcclVocabGather,
+    _try_make_p2p_vocab_gather,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -231,6 +239,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
         # FP32 logits: softcap each rank's vocab shard before the gather, and
         # gather them as bfloat16 pairs (multimem, or NCCL when it is disabled).
         self.shard_softcap = None
+        self._p2p_gather = None
         if self.use_fp32_lm_head:
             self.shard_softcap = self.final_logit_softcapping
             self.final_logit_softcapping = None
@@ -242,6 +251,13 @@ class Inkling2LogitsProcessor(LogitsProcessor):
             self._logits_gatherer(
                 torch.zeros((1, shard_width), dtype=torch.float32, device=device)
             )
+        if (
+            self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and self._p2p_gather is None
+        ):
+            group = get_parallel().tp_group
+            self._p2p_gather = _try_make_p2p_vocab_gather(group, NcclVocabGather(group))
 
     def _compute_lm_head(
         self, hidden_states, lm_head, embedding_bias=None, *, out=None
@@ -267,8 +283,46 @@ class Inkling2LogitsProcessor(LogitsProcessor):
         logits = super()._get_logits(
             hidden_states, lm_head, logits_metadata, embedding_bias, use_logits_buffer
         )
+        if self.is_deferred_shard(logits):
+            return logits
         logits[..., self.config.vocab_size :] = float("-inf")
         return logits
+
+    def is_deferred_shard(self, logits):
+        return (
+            self.defer_verify_gather
+            and logits is not None
+            and logits.shape[-1] < self.vocab_size
+        )
+
+    def finish_deferred_gather(self, logits):
+        full = super().finish_deferred_gather(logits)
+        full[..., self.config.vocab_size :] = float("-inf")
+        return full
+
+    def deferred_local_argmax(self, logits):
+        group = get_parallel().tp_group
+        shard_width = logits.shape[1]
+        col_offset = group.rank_in_group * shard_width
+        valid_width = max(0, min(shard_width, self.config.vocab_size - col_offset))
+        return softcap_row_argmax(logits, None, valid_width, col_offset)
+
+    def deferred_argmax(self, logits):
+        group = get_parallel().tp_group
+        num_tokens = logits.shape[0]
+        local = self.deferred_local_argmax(logits)
+        if self._p2p_gather is not None:
+            gathered = self._p2p_gather.gather_stacked(local).view(
+                group.world_size, num_tokens, 2
+            )
+        else:
+            gathered = torch.empty(
+                (group.world_size, num_tokens, 2),
+                dtype=local.dtype,
+                device=local.device,
+            )
+            group.all_gather_into_tensor(gathered.view(-1, 2), local)
+        return merge_row_argmax_shards(gathered)
 
 
 class Inkling2CausalLLM(nn.Module):

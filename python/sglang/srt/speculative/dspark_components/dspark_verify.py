@@ -190,6 +190,8 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        target_predict: Optional[torch.Tensor] = None,
+        target_sharded: bool = False,
     ) -> AcceptOuts:
         """Produce the per-request accept outcome after target verify.
 
@@ -213,6 +215,8 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            target_predict=target_predict,
+            target_sharded=target_sharded,
         )
         greedy_bonus = simulate_bonus_sampling_info is None and (
             sampling_info is None or sampling_info.is_all_greedy
@@ -604,8 +608,10 @@ class DsparkVerifyEpilogue:
         accept_tail_max_bs: int = 0,
         deferred_draft_kv: Optional[DeferredDraftKVStore] = None,
         post_fold: bool = False,
+        target_lp=None,
     ) -> None:
         self.max_bs = int(max_bs)
+        self._target_lp = target_lp
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
         # and the bonus into the FutureMap's slots; built at the first warmup.
         self._post_fold = bool(post_fold)
@@ -863,7 +869,10 @@ class DsparkVerifyEpilogue:
         simulate_fold the bonus select runs in the tail."""
         bs = candidates.shape[0]
         # Under simulate_fold the tail does not read the argmax; it still runs as served.
-        target_predict = sampling_argmax(logits).view(-1)
+        if self._target_lp is not None and self._target_lp.is_deferred_shard(logits):
+            target_predict = self._target_lp.deferred_argmax(logits).view(-1)
+        else:
+            target_predict = sampling_argmax(logits).view(-1)
         bonus_parts = None
         if self.simulate_fold:
             bonus_parts = (
@@ -1077,11 +1086,17 @@ class DsparkVerifyEpilogue:
         self, *, candidates, logits, draft_tokens, seq_lens, cutoff_verify_lens=None
     ) -> torch.Tensor:
         bs = candidates.shape[0]
+        target_predict = (
+            self._target_lp.deferred_argmax(logits)
+            if self._target_lp is not None and self._target_lp.is_deferred_shard(logits)
+            else None
+        )
         correct_len, bonus, cap_trim_lens = AcceptGreedy.execute(
             candidates=candidates,
             target_logits=logits,
             verify_num_draft_tokens=self.stride,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=target_predict,
         )
         if self.simulate_fold:
             # Before the TP broadcast in build_accept_outs: every rank commits rank 0's draw.
@@ -1349,6 +1364,8 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    target_predict: Optional[torch.Tensor] = None,
+    target_sharded: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1359,6 +1376,7 @@ def accept_draft_tokens(
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=target_predict,
         )
     if _accepts_on_shards(draft_block, route, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
@@ -1375,6 +1393,7 @@ def accept_draft_tokens(
             key=draft_block.noise.key,
             offset=draft_block.noise.offset,
             verify_lens=cutoff_verify_lens,
+            target_sharded=target_sharded,
         )
     elif _blockwise_rejection_applies(
         route=route,
