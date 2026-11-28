@@ -58,7 +58,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 
-VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
+VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 48
 
 
 class Inkling2DecoderLayer(nn.Module):

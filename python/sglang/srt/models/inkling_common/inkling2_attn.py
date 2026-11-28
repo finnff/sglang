@@ -2,8 +2,12 @@ from functools import partial
 from typing import NamedTuple
 
 import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.attention.inkling2_attn import (
     combine_gate_sink,
     compute_log_scaling_tau,
@@ -77,6 +81,95 @@ def _stacked(sources):
     if adjacent and q.ndim == 2:
         return q.as_strided((3 * q.shape[0], q.shape[1]), q.stride())
     return torch.cat(sources)
+
+
+@triton.jit
+def _split_qkvr_kernel(
+    X3,
+    W,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SX0,
+    SX1: tl.constexpr,
+    SW: tl.constexpr,
+    SY: tl.constexpr,
+    N_Q: tl.constexpr,
+    N_QK: tl.constexpr,
+    N_QKV: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    MP: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    pid = tl.program_id(0)
+    col0 = pid * BN
+    cols = col0 + tl.arange(0, BN)
+    rows = tl.arange(0, MP)
+    # X3 is (3, M, K): index 0=Q (used for Q and R+Gate+Sinks), 1=K, 2=V.
+    src_idx = tl.where(
+        (col0 >= N_Q) & (col0 < N_QK),
+        1,
+        tl.where((col0 >= N_QK) & (col0 < N_QKV), 2, 0),
+    )
+    x_base = X3 + src_idx.to(tl.int64) * SX0
+    acc = tl.zeros((MP, BN), tl.float32)
+    for k0 in range(0, K, BK):
+        ks = k0 + tl.arange(0, BK)
+        w = tl.load(
+            W + cols[None, :].to(tl.int64) * SW + ks[:, None],
+            (cols[None, :] < N) & (ks[:, None] < K),
+            other=0,
+        )
+        x = tl.load(
+            x_base + rows[:, None] * SX1 + ks[None, :],
+            (rows[:, None] < M) & (ks[None, :] < K),
+            other=0,
+        )
+        acc += tl.dot(x, w)
+    tl.store(
+        Y + rows[:, None] * SY + cols[None, :],
+        acc.to(Y.dtype.element_ty),
+        (rows[:, None] < M) & (cols[None, :] < N),
+    )
+
+
+def _split_qkvr_launch(sources, weight, n_q, n_qk, n_qkv):
+    m, k = sources.q.shape
+    n = weight.shape[0]
+    x3 = _stacked(sources).view(3, m, k)
+    y = torch.empty((m, n), dtype=sources.q.dtype, device=sources.q.device)
+    bn = 32
+    bk = 256 if m <= 16 else 128
+    mp = max(16, triton.next_power_of_2(m))
+    pdl = is_arch_support_pdl()
+    _split_qkvr_kernel[(triton.cdiv(n, bn),)](
+        x3,
+        weight,
+        y,
+        m,
+        n,
+        k,
+        x3.stride(0),
+        x3.stride(1),
+        weight.stride(0),
+        y.stride(0),
+        n_q,
+        n_qk,
+        n_qkv,
+        BN=bn,
+        BK=bk,
+        MP=mp,
+        USE_PDL=pdl,
+        num_warps=4,
+        num_stages=3,
+        **({"launch_pdl": True} if pdl else {}),
+    )
+    return y
 
 
 class QKL2Clip(nn.Module):
@@ -422,6 +515,30 @@ class Inkling2Attention(nn.Module):
 
     def _project_sources(self, sources):
         if len({id(sources.q), id(sources.k), id(sources.v)}) == 3:
+            m = sources.q.shape[0]
+            w = getattr(self.qkvr, "weight", None)
+            if (
+                m > 0
+                and getattr(self.qkvr, "bias", None) is None
+                and isinstance(w, torch.Tensor)
+                and w.ndim == 2
+                and w.dtype == sources.q.dtype
+                and w.shape == (sum(self.split_sizes), sources.q.shape[1])
+            ):
+                n_q = self.split_sizes[0]
+                n_qk = n_q + self.split_sizes[1]
+                n_qkv = n_qk + self.split_sizes[2]
+                if m <= 64 and n_q % 32 == 0 and n_qk % 32 == 0 and n_qkv % 32 == 0:
+                    y = _split_qkvr_launch(sources, w, n_q, n_qk, n_qkv)
+                    return y.split(self.split_sizes, dim=-1)[:6]
+                if m > 64:
+                    q = F.linear(sources.q, w[:n_q])
+                    k = F.linear(sources.k, w[n_q:n_qk])
+                    v = F.linear(sources.v, w[n_qk:n_qkv])
+                    r, gate, sinks = F.linear(sources.q, w[n_qkv:]).split(
+                        self.split_sizes[3:], dim=-1
+                    )[:3]
+                    return q, k, v, r, gate, sinks
             q_proj, k_proj, v_proj = (
                 projected.split(self.split_sizes, dim=-1)[:6]
                 for projected in self.qkvr(_stacked(sources))[0].chunk(3)
