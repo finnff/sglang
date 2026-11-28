@@ -426,7 +426,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
         self._sharded_accept = (
-            is_hip()
+            is_cuda_alike()
             and not self._greedy_draft
             and self._acceptance_estimator is None
             and markov_head is not None

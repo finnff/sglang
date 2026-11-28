@@ -13,8 +13,65 @@ from functools import cached_property
 from typing import Optional, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 logger = logging.getLogger(__name__)
+
+_P2P_SMALL_MAX_ELEMS = 8192
+
+
+@triton.jit
+def _p2p_gather_small_kernel(
+    Src,
+    BufPtrs,
+    FlagPtrs,
+    State,
+    Out,
+    N,
+    rank: tl.constexpr,
+    SLOT_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """2-GPU PCIe P2P posted-write all-gather into [2, N] float32, CUDA-graph safe."""
+    epoch = tl.load(State) + 1
+    slot = (epoch & 1).to(tl.int64)
+    peer: tl.constexpr = 1 - rank
+    peer_buf = (
+        tl.load(BufPtrs + peer).to(tl.pointer_type(tl.float32)) + slot * SLOT_STRIDE
+    )
+    my_buf = (
+        tl.load(BufPtrs + rank).to(tl.pointer_type(tl.float32)) + slot * SLOT_STRIDE
+    )
+    offs = tl.arange(0, BLOCK)
+    for base in range(0, N, BLOCK):
+        idx = base + offs
+        mask = idx < N
+        v = tl.load(Src + idx, mask)
+        tl.store(peer_buf + idx, v, mask)
+        tl.store(Out + rank * N + idx, v, mask)
+    tl.debug_barrier()
+    tl.inline_asm_elementwise(
+        "fence.sc.sys; mov.b32 $0, $1;",
+        "=r,r",
+        [tl.full([1], 0, tl.int32)],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    peer_flag = tl.load(FlagPtrs + peer).to(tl.pointer_type(tl.uint32))
+    my_flag = tl.load(FlagPtrs + rank).to(tl.pointer_type(tl.uint32))
+    tl.atomic_xchg(peer_flag, epoch, sem="release", scope="sys")
+    seen = tl.atomic_add(my_flag, 0, sem="acquire", scope="sys")
+    while (seen.to(tl.int32) - epoch.to(tl.int32)) < 0:
+        seen = tl.atomic_add(my_flag, 0, sem="acquire", scope="sys")
+    tl.debug_barrier()
+    for base in range(0, N, BLOCK):
+        idx = base + offs
+        mask = idx < N
+        v = tl.load(my_buf + idx, mask)
+        tl.store(Out + peer * N + idx, v, mask)
+    tl.store(State, epoch)
 
 
 class VocabGather(ABC):
@@ -50,6 +107,125 @@ class NcclVocabGather(VocabGather):
 
     def gather_stacked(self, local: torch.Tensor) -> torch.Tensor:
         return self.group.all_gather(local, dim=0)
+
+
+class P2PVocabGather(VocabGather):
+    """2-GPU unicast PCIe P2P posted-write gather for small slices (e.g., draft partials)."""
+
+    def __init__(
+        self,
+        *,
+        group,
+        small_buf: torch.Tensor,
+        small_hdl,
+        flag_buf: torch.Tensor,
+        flag_hdl,
+        fallback: VocabGather,
+    ) -> None:
+        self.rank = int(group.rank_in_group)
+        self.world_size = int(group.world_size)
+        self.fallback = fallback
+        self._small_buf = small_buf
+        self._small_hdl = small_hdl
+        self._flag_buf = flag_buf
+        self._flag_hdl = flag_hdl
+        dev = small_buf.device
+        with torch.inference_mode(False), torch.no_grad():
+            self._buf_ptrs = torch.tensor(
+                small_hdl.buffer_ptrs, device=dev, dtype=torch.int64
+            )
+            self._flag_ptrs = torch.tensor(
+                flag_hdl.buffer_ptrs, device=dev, dtype=torch.int64
+            )
+            self._state = torch.zeros(1, device=dev, dtype=torch.uint32)
+
+    def _gather_small_f32(self, local_f32: torch.Tensor) -> torch.Tensor:
+        out = torch.empty(
+            (2 * local_f32.shape[0], local_f32.shape[1]),
+            dtype=torch.float32,
+            device=local_f32.device,
+        )
+        _p2p_gather_small_kernel[(1,)](
+            local_f32,
+            self._buf_ptrs,
+            self._flag_ptrs,
+            self._state,
+            out,
+            local_f32.numel(),
+            rank=self.rank,
+            SLOT_STRIDE=_P2P_SMALL_MAX_ELEMS,
+            BLOCK=256,
+            num_warps=4,
+        )
+        return out
+
+    def gather_stacked(self, local: torch.Tensor) -> torch.Tensor:
+        if (
+            local.is_contiguous()
+            and local.dtype == torch.float32
+            and 0 < local.numel() <= _P2P_SMALL_MAX_ELEMS
+        ):
+            return self._gather_small_f32(local)
+        return self.fallback.gather_stacked(local)
+
+    def __call__(self, local: torch.Tensor) -> torch.Tensor:
+        if (
+            local.is_contiguous()
+            and local.ndim == 2
+            and local.nbytes > 0
+            and local.nbytes <= _P2P_SMALL_MAX_ELEMS * 4
+            and (local.shape[1] * local.element_size()) % 4 == 0
+        ):
+            f32_view = local.view(torch.float32)
+            gathered = self._gather_small_f32(f32_view).view(local.dtype)
+            rows, width = local.shape
+            if rows == 1:
+                return gathered.view(1, 2 * width)
+            return (
+                gathered.view(2, rows, width)
+                .transpose(0, 1)
+                .reshape(rows, 2 * width)
+            )
+        return self.fallback(local)
+
+
+def _try_make_p2p_vocab_gather(group, fallback: VocabGather) -> Optional[VocabGather]:
+    if group.world_size != 2 or not torch.cuda.is_available() or torch.version.hip:
+        return None
+    try:
+        import torch.distributed._symmetric_memory as symm_mem
+
+        dev = torch.device("cuda", torch.cuda.current_device())
+        with torch.inference_mode(False), torch.no_grad():
+            small_buf = symm_mem.empty(
+                (2 * _P2P_SMALL_MAX_ELEMS,), dtype=torch.float32, device=dev
+            )
+            small_hdl = symm_mem.rendezvous(small_buf, group=group.device_group)
+            flag_buf = symm_mem.empty((4,), dtype=torch.uint32, device=dev)
+            flag_buf.zero_()
+            flag_hdl = symm_mem.rendezvous(flag_buf, group=group.device_group)
+            flag_hdl.barrier()
+        if (
+            len(small_hdl.buffer_ptrs) != 2
+            or len(flag_hdl.buffer_ptrs) != 2
+            or any(p == 0 for p in small_hdl.buffer_ptrs)
+            or any(p == 0 for p in flag_hdl.buffer_ptrs)
+        ):
+            return None
+        if group.rank_in_group == 0:
+            logger.info("PCIe P2P vocab gather enabled (world_size=2)")
+        return P2PVocabGather(
+            group=group,
+            small_buf=small_buf,
+            small_hdl=small_hdl,
+            flag_buf=flag_buf,
+            flag_hdl=flag_hdl,
+            fallback=fallback,
+        )
+    except Exception as e:
+        if group.rank_in_group == 0:
+            logger.warning("PCIe P2P vocab gather unavailable, using NCCL: %s", e)
+        return None
 
 
 # Collective: every rank of the group must call this, in the same order, outside
@@ -243,7 +419,8 @@ def make_vocab_gather(
         group, local_width=local_width, dtype=dtype, symm_rows=symm_rows
     )
     if lease is None:
-        return nccl
+        p2p = _try_make_p2p_vocab_gather(group, nccl)
+        return p2p if p2p is not None else nccl
     return NVLinkVocabGather(
         lease=lease,
         group=group,

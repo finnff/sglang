@@ -90,6 +90,12 @@ def sampling_accept_commit_lens(
         greedy_mask=params.greedy_mask[:bs],
         temperatures=params.temperatures[:bs],
         greedy_draft=draft_sampler.greedy_draft,
+        vocab_shard=(
+            draft_sampler.markov_head.vocab_shard
+            if draft_sampler.sharded_accept
+            else None
+        ),
+        noise=draft_sampler._noise if draft_sampler.sharded_accept else None,
     )
     correct_len, bonus, cap_trim_lens = accept_draft_tokens(
         candidates=io.candidates,
