@@ -987,11 +987,11 @@ class Inkling2Experts(nn.Module):
                 values, scales, self.w2_weight, self.w2_scale, offsets
             )
         if self.ep_size > 1:
-            partial = moe_lowm_sm120.moe_combine_f32(down, src2dst, 8)
+            partial = moe_lowm_sm120.moe_combine_bf16(down, src2dst, 8)
             combined = get_parallel().moe_ep_group.all_reduce(partial)
             if not combine:
-                return RoutedOutput(combined, self._identity[: x.shape[0]], 1)
-            return combined.to(x.dtype)
+                return RoutedOutput(combined, None, 0)
+            return combined
         if not combine:
             return RoutedOutput(down, src2dst, 8)
         return moe_lowm_sm120.moe_combine_bf16(down, src2dst, 8)
@@ -1040,10 +1040,10 @@ class Inkling2Experts(nn.Module):
             scales = None
         partial = routed_partial(down, offsets, src2dst, top_k, nvfp4_scales=scales)
         if self.ep_size > 1:
-            combined = get_parallel().moe_ep_group.all_reduce(partial)
+            combined = get_parallel().moe_ep_group.all_reduce(partial.to(x.dtype))
             if not combine:
-                return RoutedOutput(combined, self._identity[:tokens], 1)
-            return combined.to(x.dtype)
+                return RoutedOutput(combined, None, 0)
+            return combined
         out = partial.to(x.dtype)
         return out if combine else RoutedOutput(out, None, 0)
 

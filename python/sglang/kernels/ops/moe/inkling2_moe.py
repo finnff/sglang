@@ -373,12 +373,17 @@ def _routed_partial(
     for k in tl.static_range(TOP_K):
         row = tl.load(Src2Dst + src * TOP_K + k)
         inside = (row >= lo) & (row < hi)
-        x = tl.load(X + row.to(tl.int64) * N + cols, (cols < N) & inside, other=0)
-        if SCALED:
-            x = x * _nvfp4_row_scale(
-                XAmax, WAmax, WDenominator, _row_expert(Offsets, row, E, SEARCH), row
-            )
-        total += tl.where(inside, x.to(tl.bfloat16).to(tl.float32), 0.0)
+        if inside:
+            x = tl.load(X + row.to(tl.int64) * N + cols, cols < N, other=0)
+            if SCALED:
+                x = x * _nvfp4_row_scale(
+                    XAmax,
+                    WAmax,
+                    WDenominator,
+                    _row_expert(Offsets, row, E, SEARCH),
+                    row,
+                )
+            total += x.to(tl.bfloat16).to(tl.float32)
     tl.store(Y + src * N + cols, total, cols < N)
 
 
