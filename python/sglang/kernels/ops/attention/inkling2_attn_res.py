@@ -12,6 +12,7 @@ from cutlass.cute.arch.nvvm_wrappers import warp_reduction
 from cutlass.cute.runtime import make_fake_compact_tensor
 
 from sglang.kernels.ops.attention.flash_attn.cute.copy_utils import (
+    cpasync_bulk_g2s,
     store_shared_remote_fp32x4,
 )
 from sglang.kernels.ops.layernorm.inkling2_cute_utils import (
@@ -119,7 +120,12 @@ class AttnResFwdKernel:
         mbar_ptr = pipeline.producer_get_barrier(producer_state)
         pipeline.producer_acquire(producer_state)
         with cute.arch.elect_one():
-            cute.copy(copy_atom, mXRow, sXRow, mbar_ptr=mbar_ptr)
+            # SM120 ptxas lowers the .shared::cluster bulk copy CopyBulkG2SOp emits to a syscall, and
+            # the driver then reserves ~14.5 KB of stack per resident thread (3.4 GB per GPU).
+            if const_expr(self.cluster_size == 1):
+                cpasync_bulk_g2s(mXRow.iterator, sXRow.iterator, mbar_ptr, self.X_load_bytes)
+            else:
+                cute.copy(copy_atom, mXRow, sXRow, mbar_ptr=mbar_ptr)
         pipeline.producer_commit(producer_state)
         producer_state.advance()
         return producer_state
@@ -139,7 +145,12 @@ class AttnResFwdKernel:
         mbar_ptr = pipeline.producer_get_barrier(producer_state)
         pipeline.producer_acquire(producer_state)
         with cute.arch.elect_one():
-            cute.copy(copy_atom, mARow, sARow, mbar_ptr=mbar_ptr)
+            # SM120 ptxas lowers the .shared::cluster bulk copy CopyBulkG2SOp emits to a syscall, and
+            # the driver then reserves ~14.5 KB of stack per resident thread (3.4 GB per GPU).
+            if const_expr(self.cluster_size == 1):
+                cpasync_bulk_g2s(mARow.iterator, sARow.iterator, mbar_ptr, self.X_load_bytes)
+            else:
+                cute.copy(copy_atom, mARow, sARow, mbar_ptr=mbar_ptr)
         pipeline.producer_commit(producer_state)
         producer_state.advance()
         return producer_state

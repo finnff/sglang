@@ -39,7 +39,7 @@ from sglang.srt.utils import get_device_core_count
 PADDED_DECODE_MIN_TOKENS = 8
 # linear() sums split-K partials up to this many rows (its tiles < 256 branch).
 PAIRED_PARTIALS_MAX_TOKENS = 2048
-VERIFY_REL_BIAS_MAX_TOKENS = 32
+VERIFY_REL_BIAS_MAX_TOKENS = 48
 
 
 def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
