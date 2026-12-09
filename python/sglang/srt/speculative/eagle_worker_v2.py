@@ -446,7 +446,33 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if self.hot_token_id is not None and head is not None:
                 head = head.clone()
                 self.hot_token_id = self.hot_token_id.to(head.device)
-                head.data = head.data[self.hot_token_id]
+                # [hill-climb patch] Vocab-parallel head (TP > 1): head is this rank's shard
+                # [r * n, (r + 1) * n). The map is per shard, [shard0 hot | shard1 hot | ...],
+                # equal parts, so each rank keeps its own part and the TP all-gather of the
+                # draft logits yields columns in hot_token_id order.
+                from sglang.srt.distributed.parallel_state import (
+                    get_tensor_model_parallel_rank,
+                    get_tensor_model_parallel_world_size,
+                )
+
+                tp_size = get_tensor_model_parallel_world_size()
+                full_vocab = self.target_worker.model_runner.model_config.vocab_size
+                if tp_size > 1 and head.shape[0] < full_vocab:
+                    n, k = head.shape[0], self.hot_token_id.numel() // tp_size
+                    r = get_tensor_model_parallel_rank()
+                    local = self.hot_token_id[r * k : (r + 1) * k] - r * n
+                    assert (
+                        self.hot_token_id.numel() % tp_size == 0
+                        and n * tp_size >= full_vocab
+                        and int(local.min()) >= 0
+                        and int(local.max()) < n
+                    ), "speculative token map is not split per TP shard"
+                    head.data = head.data[local]
+                    logger.info(
+                        f"Draft lm_head pruned per TP shard: rank {r} keeps {k} of {n} rows"
+                    )
+                else:
+                    head.data = head.data[self.hot_token_id]
 
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
