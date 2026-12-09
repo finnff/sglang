@@ -566,6 +566,9 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        # Set by EagleDraftWorker for topk=1 sharded local argmax: return this
+        # rank's local LM-head shard directly without TP all-gather or FP32 cast.
+        self.return_local_logits_shard = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -782,6 +785,17 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            if self.return_local_logits_shard and self.beam_trie_output_head is None:
+                logits = self._get_shard_logits(pruned_states, lm_head, logits_metadata)
+                sampled_logits = (
+                    logits[sample_indices] if sample_indices is not None else logits
+                )
+                return LogitsProcessorOutput(
+                    next_token_logits=sampled_logits,
+                    hidden_states=hidden_states_to_store,
+                    last_hidden_states=last_hidden_states_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(

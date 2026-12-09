@@ -8,6 +8,8 @@ import torch
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
+    draft_topk1_sharded_argmax_only,
+    draft_topk1_sharded_postprocess,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.environ import envs
@@ -191,6 +193,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    use_sharded_draft_topk1: bool = False
 
     def __init__(
         self,
@@ -477,6 +480,47 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+        self._maybe_enable_sharded_draft_topk1()
+
+    def _maybe_enable_sharded_draft_topk1(self) -> None:
+        self.use_sharded_draft_topk1 = False
+        if not (
+            self.topk == 1
+            and (_is_cuda or _is_hip)
+            and not get_spec().speculative_use_rejection_sampling
+            and self.draft_runtime is eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
+            and not getattr(self.server_args, "enable_nvidia_megakernel", False)
+        ):
+            return
+        draft_lp = getattr(self.draft_runner.model, "logits_processor", None)
+        draft_head = getattr(self.draft_runner.model, "lm_head", None)
+        if draft_lp is None or draft_head is None or not hasattr(draft_head, "weight"):
+            return
+        with draft_tp_context(self.parallel_layout):
+            tp_size = get_parallel().tp_group.world_size
+        if not (
+            tp_size > 1
+            and draft_lp.do_tensor_parallel_all_gather
+            and not draft_lp.use_attn_tp_group
+            and not draft_lp.do_tensor_parallel_all_gather_dp_attn
+            and not draft_lp.use_tp_lm_head_all_to_all
+            and draft_lp.final_logit_softcapping is None
+        ):
+            return
+        local_vocab = draft_head.weight.shape[0]
+        expected_vocab = (
+            self.hot_token_id.numel()
+            if self.hot_token_id is not None
+            else self.draft_runner.model_config.vocab_size
+        )
+        if local_vocab * tp_size != expected_vocab or expected_vocab > (1 << 24):
+            return
+        draft_lp.return_local_logits_shard = True
+        self.use_sharded_draft_topk1 = True
+        log_info_on_rank0(
+            logger,
+            f"Draft topk=1 sharded local argmax enabled: tp={tp_size}, local_vocab={local_vocab}",
+        )
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -1004,6 +1048,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             i + 1,
                             mrope,
                         )
+                    elif self.use_sharded_draft_topk1:
+                        topk_p, topk_index = draft_topk1_sharded_postprocess(
+                            logits_output.next_token_logits,
+                            get_parallel().tp_group,
+                            forward_batch.positions,
+                            draft_tokens_topk1,
+                            i + 1,
+                        )
                     elif _is_cuda or _is_hip:
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,
@@ -1027,11 +1079,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                oob_vocab_size = (
+                    logits_output.next_token_logits.shape[-1]
+                    * get_parallel().tp_group.world_size
+                    if self.use_sharded_draft_topk1
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    oob_vocab_size,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={oob_vocab_size}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1350,6 +1408,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 positions=batch.seq_lens,
                 fused=self.use_fused_draft_sample,
             )
+        elif self.use_sharded_draft_topk1:
+            topk_p, topk_index = draft_topk1_sharded_argmax_only(
+                logits_output.next_token_logits, get_parallel().tp_group
+            )
         else:
             probs = renorm_draft_probs(
                 logits_output.next_token_logits, batch.sampling_info, False
@@ -1538,7 +1600,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     positions=batch_result.new_seq_lens,
                     fused=self.use_fused_draft_sample,
                 )
-            if self.topk == 1 and _is_hip:
+            if self.use_sharded_draft_topk1:
+                ret_topk_p, ret_topk_index = draft_topk1_sharded_argmax_only(
+                    draft_logits_output.next_token_logits, get_parallel().tp_group
+                )
+            elif self.topk == 1 and _is_hip:
                 ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
                     draft_logits_output.next_token_logits
                 )
