@@ -461,19 +461,49 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 tp_size = get_tensor_model_parallel_world_size()
                 full_vocab = self.target_worker.model_runner.model_config.vocab_size
                 if tp_size > 1 and head.shape[0] < full_vocab:
-                    n, k = head.shape[0], self.hot_token_id.numel() // tp_size
-                    r = get_tensor_model_parallel_rank()
-                    local = self.hot_token_id[r * k : (r + 1) * k] - r * n
                     assert (
                         self.hot_token_id.numel() % tp_size == 0
-                        and n * tp_size >= full_vocab
-                        and int(local.min()) >= 0
-                        and int(local.max()) < n
-                    ), "speculative token map is not split per TP shard"
-                    head.data = head.data[local]
-                    logger.info(
-                        f"Draft lm_head pruned per TP shard: rank {r} keeps {k} of {n} rows"
+                        and head.shape[0] * tp_size >= full_vocab
+                        and int(self.hot_token_id.min()) >= 0
+                        and int(self.hot_token_id.max()) < full_vocab
+                    ), "speculative token map size/range incompatible with TP vocab shards"
+                    n, k = head.shape[0], self.hot_token_id.numel() // tp_size
+                    r = get_tensor_model_parallel_rank()
+                    all_per_shard = all(
+                        int(self.hot_token_id[d * k : (d + 1) * k].min()) >= d * n
+                        and int(self.hot_token_id[d * k : (d + 1) * k].max())
+                        < (d + 1) * n
+                        for d in range(tp_size)
                     )
+                    if all_per_shard:
+                        local = self.hot_token_id[r * k : (r + 1) * k] - r * n
+                        head.data = head.data[local]
+                        logger.info(
+                            f"Draft lm_head pruned per TP shard: rank {r} keeps {k} of {n} rows"
+                        )
+                    else:
+                        from sglang.srt.distributed import (
+                            tensor_model_parallel_all_reduce,
+                        )
+
+                        my_head = None
+                        for d in range(tp_size):
+                            ids_d = self.hot_token_id[d * k : (d + 1) * k]
+                            mine = (ids_d >= r * n) & (ids_d < (r + 1) * n)
+                            buf = torch.zeros(
+                                (k, head.shape[1]),
+                                dtype=head.dtype,
+                                device=head.device,
+                            )
+                            if mine.any():
+                                buf[mine] = head.data[ids_d[mine] - r * n]
+                            buf = tensor_model_parallel_all_reduce(buf)
+                            if d == r:
+                                my_head = buf
+                        head.data = my_head
+                        logger.info(
+                            f"Draft lm_head pruned globally across TP: rank {r} holds {k} of {self.hot_token_id.numel()} hot rows"
+                        )
                 else:
                     head.data = head.data[self.hot_token_id]
 
