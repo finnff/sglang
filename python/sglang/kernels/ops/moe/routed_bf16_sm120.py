@@ -18,7 +18,8 @@ _MAX_EXPERTS = 256
 _LOWM_MAX_TOKENS = 4
 _MAX_TOKENS = 16
 _HIDDEN_SIZE = 2048
-_INTERMEDIATE_SIZE = 512
+# Per-rank intermediate size: 512 at TP1, 256 at TP2.
+_INTERMEDIATE_SIZES = (256, 512)
 
 # Tuned on 188-SM RTX PRO 6000 Blackwell:
 # Low-M (1..4):  (unroll_one, unroll_many, down_warps, down_unroll, policy, pdl_flags)
@@ -28,13 +29,13 @@ _VERIFY_TACTIC = (4, 384, 8, 2, 1, 3)
 
 
 @cache_once
-def _jit_routed_bf16_sm120_module() -> Module:
+def _jit_routed_bf16_sm120_module(inter: int) -> Module:
     lowm_one, lowm_many, _, lowm_down_unroll, lowm_policy, _ = _LOWM_TACTIC
     ver_up_unroll, _, _, ver_down_unroll, ver_policy, _ = _VERIFY_TACTIC
-    shape = f"{_HIDDEN_SIZE}, {_INTERMEDIATE_SIZE}"
+    shape = f"{_HIDDEN_SIZE}, {inter}"
     return load_jit(
         "routed_bf16_sm120",
-        f"{_HIDDEN_SIZE}_{_INTERMEDIATE_SIZE}",
+        f"{_HIDDEN_SIZE}_{inter}",
         cuda_files=["moe/routed_bf16_sm120.cuh"],
         cuda_wrappers=[
             (
@@ -86,8 +87,10 @@ def can_use_routed_bf16_sm120(
         return False
     tokens = hidden_states.shape[0]
     num_experts = w1.shape[0]
+    inter = w2.shape[2]
     return (
-        0 < tokens <= _MAX_TOKENS
+        inter in _INTERMEDIATE_SIZES
+        and 0 < tokens <= _MAX_TOKENS
         and 0 < num_experts <= _MAX_EXPERTS
         and hidden_states.device
         == w1.device
@@ -95,8 +98,8 @@ def can_use_routed_bf16_sm120(
         == topk_weights.device
         == topk_ids.device
         and _aligned_bf16(hidden_states, (tokens, _HIDDEN_SIZE))
-        and _aligned_bf16(w1, (num_experts, 2 * _INTERMEDIATE_SIZE, _HIDDEN_SIZE))
-        and _aligned_bf16(w2, (num_experts, _HIDDEN_SIZE, _INTERMEDIATE_SIZE))
+        and _aligned_bf16(w1, (num_experts, 2 * inter, _HIDDEN_SIZE))
+        and _aligned_bf16(w2, (num_experts, _HIDDEN_SIZE, inter))
         and topk_ids.shape == (tokens, _TOP_K)
         and topk_ids.dtype == torch.int32
         and topk_ids.is_contiguous()
@@ -127,12 +130,12 @@ def routed_bf16_sm120(
     """
     tokens = hidden_states.shape[0]
     act = torch.empty(
-        (tokens * _TOP_K, _INTERMEDIATE_SIZE),
+        (tokens * _TOP_K, w2.shape[2]),
         dtype=hidden_states.dtype,
         device=hidden_states.device,
     )
     out = hidden_states if inplace else torch.empty_like(hidden_states)
-    module = _jit_routed_bf16_sm120_module()
+    module = _jit_routed_bf16_sm120_module(w2.shape[2])
     if tokens <= _LOWM_MAX_TOKENS:
         module.gate_up_act_lowm(hidden_states, topk_ids, w1, act, _LOWM_TACTIC[5])
         module.down_combine_lowm(

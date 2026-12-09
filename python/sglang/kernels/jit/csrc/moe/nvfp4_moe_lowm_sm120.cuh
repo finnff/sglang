@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SM120 routed NVFP4 MoE for 1..8 tokens on Marlin-repacked experts (W4A16),
-// specialized for hidden 2048, intermediate 512, top-8.
+// specialized for hidden 2048, top-8 and a per-rank intermediate of 512 (TP1) or 256 (TP2).
 //
 // gate_up: one CTA per (routed expert, 64-column gate/up tile pair); its warps
 //   split K, sum in warp order through shared memory and write
@@ -26,7 +26,6 @@ namespace sglang::nvfp4_moe_lowm {
 namespace {
 
 constexpr int kHidden = 2048;
-constexpr int kInter = 512;
 constexpr int kTopK = 8;
 constexpr int kMaxTokens = 8;
 constexpr int kMaxRoutes = kMaxTokens * kTopK;
@@ -37,13 +36,20 @@ constexpr int kWarps = 4;
 constexpr int kThreads = kWarps * 32;
 constexpr uint32_t kFull = 0xffffffffu;
 
-constexpr int kUpNTiles = 2 * kInter / kTileN;
 constexpr int kUpKTiles = kHidden / kTileK;
-constexpr int kPairs = kInter / kTileN;
 constexpr int kDownNTiles = kHidden / kTileN;
-constexpr int kDownKTiles = kInter / kTileK;
-constexpr int64_t kUpExpertWords = static_cast<int64_t>(kUpKTiles) * kUpNTiles * kTileWords;
-constexpr int64_t kDownExpertWords = static_cast<int64_t>(kDownKTiles) * kDownNTiles * kTileWords;
+
+// Shapes that depend on the per-rank intermediate size (TP shards it; Marlin tiles and
+// the 64-column scale permutation do not depend on it).
+template <int kInter>
+struct Dims {
+  static_assert(kInter % kTileN == 0 && (kInter / kTileK) % 8 == 0);
+  static constexpr int kUpNTiles = 2 * kInter / kTileN;
+  static constexpr int kPairs = kInter / kTileN;
+  static constexpr int kDownKTiles = kInter / kTileK;
+  static constexpr int64_t kUpExpertWords = static_cast<int64_t>(kUpKTiles) * kUpNTiles * kTileWords;
+  static constexpr int64_t kDownExpertWords = static_cast<int64_t>(kDownKTiles) * kDownNTiles * kTileWords;
+};
 // Marlin's processed NVFP4 global scale is the true one times 2^119; the e2m1 and
 // scale bit tricks below leave products at 2^-8.
 constexpr float kGlobalToOut = 0x1p-111f;
@@ -207,7 +213,7 @@ __device__ __forceinline__ float bf16_round(float v) {
 // One CTA per (routed expert, 64-column gate/up tile pair); its warps split K and
 // reduce through shared memory in warp order.
 // 16 warps up to 4 tokens, 8 warps past that: the shared reduction stays at 32 KB.
-template <int kUpWarps, int kTok>
+template <int kUpWarps, int kTok, int kInter>
 __global__ void __launch_bounds__(kUpWarps * 32) gate_up_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int* __restrict__ topk_ids,
@@ -219,6 +225,8 @@ __global__ void __launch_bounds__(kUpWarps * 32) gate_up_kernel(
   __shared__ Routing<kTok> r;
   __shared__ int s_ids[Routing<kTok>::kRoutes], s_first[Routing<kTok>::kRoutes];
   __shared__ float red[kUpWarps][kTok][2 * kTileN];
+  constexpr int kUpNTiles = Dims<kInter>::kUpNTiles, kPairs = Dims<kInter>::kPairs;
+  constexpr int64_t kUpExpertWords = Dims<kInter>::kUpExpertWords;
   int const lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   int const g = lane >> 2, t = lane & 3;
   device::PDLWaitPrimary<true>();
@@ -304,7 +312,7 @@ __global__ void __launch_bounds__(kUpWarps * 32) gate_up_kernel(
 }
 
 // One warp per (routed expert, 64-column tile); writes bf16(bf16(y) * w) per route.
-template <int kTok>
+template <int kTok, int kInter>
 __global__ void __launch_bounds__(kThreads) down_kernel(
     const __nv_bfloat16* __restrict__ act,
     const int* __restrict__ topk_ids,
@@ -316,6 +324,8 @@ __global__ void __launch_bounds__(kThreads) down_kernel(
     int tokens) {
   __shared__ Routing<kTok> r;
   __shared__ int s_ids[Routing<kTok>::kRoutes], s_first[Routing<kTok>::kRoutes];
+  constexpr int kDownKTiles = Dims<kInter>::kDownKTiles;
+  constexpr int64_t kDownExpertWords = Dims<kInter>::kDownExpertWords;
   int const lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   int const g = lane >> 2, t = lane & 3;
   // topk_ids were complete before gate_up_kernel passed its own wait, and it
@@ -413,8 +423,8 @@ __global__ void __launch_bounds__(256)
   *reinterpret_cast<uint4*>(out + static_cast<int64_t>(m) * kHidden + col) = o;
 }
 
-inline void
-run(tvm::ffi::TensorView x,
+template <int kInter>
+void run(tvm::ffi::TensorView x,
     tvm::ffi::TensorView topk_ids,
     tvm::ffi::TensorView topk_weights,
     tvm::ffi::TensorView w13,
@@ -428,6 +438,7 @@ run(tvm::ffi::TensorView x,
     tvm::ffi::TensorView out,
     int64_t max_slots) {
   using namespace host;
+  using D = Dims<kInter>;
   auto M = SymbolicSize{"tokens"};
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
@@ -437,8 +448,8 @@ run(tvm::ffi::TensorView x,
   int const tokens = static_cast<int>(M.unwrap());
   RuntimeCheck(tokens >= 1 && tokens <= kMaxTokens, "nvfp4_moe_lowm: 1..8 tokens");
   RuntimeCheck(
-      w13.size(1) * w13.size(2) == kUpExpertWords && w2.size(1) * w2.size(2) == kDownExpertWords,
-      "weights are not Marlin-packed 2048x1024 / 512x2048 NVFP4 experts");
+      w13.size(1) * w13.size(2) == D::kUpExpertWords && w2.size(1) * w2.size(2) == D::kDownExpertWords,
+      "weights are not Marlin-packed 2048 x (2 * inter) / inter x 2048 NVFP4 experts");
   TensorMatcher({kMaxRoutes, kInter}).with_dtype<bf16_t>().with_device(device).verify(act);
   TensorMatcher({kMaxRoutes, kHidden}).with_dtype<bf16_t>().with_device(device).verify(routed);
   int const slots = static_cast<int>(max_slots);
@@ -446,8 +457,8 @@ run(tvm::ffi::TensorView x,
   auto const* ids = static_cast<const int*>(topk_ids.data_ptr());
   auto* actp = static_cast<__nv_bfloat16*>(act.data_ptr());
   bool const small = tokens <= 4;
-  auto const gate_up = small ? gate_up_kernel<16, 4> : gate_up_kernel<8, 8>;
-  LaunchKernel(slots * kPairs, (tokens <= 4 ? 16 : 8) * 32, dev)
+  auto const gate_up = small ? gate_up_kernel<16, 4, kInter> : gate_up_kernel<8, 8, kInter>;
+  LaunchKernel(slots * D::kPairs, (tokens <= 4 ? 16 : 8) * 32, dev)
       .enable_pdl(true)(
           gate_up,
           static_cast<const __nv_bfloat16*>(x.data_ptr()),
@@ -459,7 +470,7 @@ run(tvm::ffi::TensorView x,
           tokens);
   LaunchKernel((slots * kDownNTiles + kWarps - 1) / kWarps, kThreads, dev)
       .enable_pdl(true)(
-          small ? down_kernel<4> : down_kernel<8>,
+          small ? down_kernel<4, kInter> : down_kernel<8, kInter>,
           static_cast<const __nv_bfloat16*>(actp),
           ids,
           static_cast<const float*>(topk_weights.data_ptr()),
