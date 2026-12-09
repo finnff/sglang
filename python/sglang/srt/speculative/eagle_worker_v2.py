@@ -269,8 +269,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """Under embedding replication the draft loads its own full embedding table on
         every rank. Share the target's now, so that copy is freed before the scheduler
         sizes the KV pool instead of after."""
-        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get():
-            self._share_target_embed_and_head()
+        # [upstream #53268] share unconditionally, so the draft's own vocabulary tensors are
+        # freed before the scheduler profiles free VRAM for the KV/Mamba pools.
+        self._share_target_embed_and_head()
 
     def _share_target_embed_and_head(self):
         self.init_token_map()
