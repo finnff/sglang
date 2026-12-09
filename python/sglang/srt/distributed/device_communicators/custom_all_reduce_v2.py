@@ -105,6 +105,28 @@ def _ceil_align(nbytes: int, align: int) -> int:
     return (nbytes + align - 1) // align * align
 
 
+def _has_p2p_native_atomics(device: torch.device, world_size: int) -> bool:
+    """Return True if CUDA P2P native atomics (red.add.sys) are supported between ranks."""
+    if _is_hip or world_size <= 1:
+        return True
+    try:
+        import ctypes
+
+        cudart = ctypes.CDLL("libcudart.so")
+        # cudaDevP2PAttrNativeAtomicSupported == 3
+        val = ctypes.c_int(0)
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        for peer in range(world_size):
+            if peer == dev_idx:
+                continue
+            rc = cudart.cudaDeviceGetP2PAttribute(ctypes.byref(val), 3, dev_idx, peer)
+            if rc != 0 or val.value == 0:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _is_gfx1250(device: torch.device) -> bool:
     index = device.index if device.index is not None else torch.cuda.current_device()
     return torch.cuda.get_device_properties(index).gcnArchName.startswith("gfx1250")
@@ -238,6 +260,7 @@ class CustomAllReduceV2:
                     buffer_size=hier_ring_simple_buffer_size,
                 )
             )
+        explicit_push_size = max_push_size is not None
         if max_pull_size is None:
             max_pull_size = min(base_config.max_pull_bytes, max_size)
         if max_push_size is None:
@@ -247,14 +270,40 @@ class CustomAllReduceV2:
         if _FORCE_PUSH_SIZE_KB is not None:
             max_push_size = int(_FORCE_PUSH_SIZE_KB) * 1024
 
+        # Pull kernels (1shot_pull / 2shot_pull) rely on cross-GPU red.add.sys
+        # atomics in Barrier::arrive(). On PCIe P2P without native atomics, those
+        # remote RMWs lose increments and deadlock; run push-only (Lamport
+        # 1shot_push uses only posted st.relaxed.sys writes and rank-local epoch).
+        p2p_push_only = not _has_p2p_native_atomics(device, self.world_size)
+        if p2p_push_only:
+            max_pull_size = 0
+            if (
+                self.world_size == 2
+                and not explicit_push_size
+                and _FORCE_PUSH_SIZE_KB is None
+            ):
+                max_push_size = max(max_push_size, max_size)
+            logger.info(
+                "CustomAllReduceV2: PCIe P2P without native atomics -> "
+                "push-only mode (1shot_push <= %d KB, pull disabled)",
+                max_push_size // 1024,
+            )
+
         def force_thresholds(heuristic):
             # forced sizes bypass the tuned NCCL-crossover heuristics: lift
             # each direction's ceiling to the forced workspace capacity (the
             # clip() below only ever lowers thresholds)
             if _FORCE_PULL_SIZE_KB is not None:
                 heuristic = heuristic._replace(two_shot_pull_threshold=max_pull_size)
-            if _FORCE_PUSH_SIZE_KB is not None:
+            if _FORCE_PUSH_SIZE_KB is not None or (
+                p2p_push_only and self.world_size == 2
+            ):
                 heuristic = heuristic._replace(one_shot_push_threshold=max_push_size)
+            if p2p_push_only:
+                heuristic = heuristic._replace(
+                    one_shot_pull_threshold=0,
+                    two_shot_pull_threshold=0,
+                )
             return heuristic
 
         base_config = base_config._replace(
@@ -680,4 +729,6 @@ def can_use_custom_all_reduce_v2(
         supported_world_size=list(supported),
         cls_name="CustomAllReduceV2",
     )
-    return full_nvlink is True
+    # Allow TP=2 PCIe P2P (full_nvlink is False) just like legacy CustomAllreduce;
+    # None means unsupported world size / multi-node / failed P2P check.
+    return full_nvlink is not None
